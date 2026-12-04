@@ -35,21 +35,28 @@ function base64url(bytes: Uint8Array): string {
     .replace(/=+$/, "");
 }
 
+const AMOUNT_INPUT = /^(\d+)(?:\.(\d{1,2}))?$/;
+
 /**
- * Normalize a calculator amount ("12", "12.5", "12.50") to exactly two decimal
- * places ("12.00", "12.50"). This matches the `W3sPaymentDataV1.amount` shape
- * the Android sender emits (`/^\d+\.\d{2}$/`), so the deeplink amount and the
- * decrypted-payload amount compare byte-for-byte.
+ * Normalize an amount with at most two decimals ("12", "12.5", "12.50") to
+ * exactly two ("12.00", "12.50"). This matches the `W3sPaymentDataV1.amount`
+ * shape the Android sender emits (`/^\d+\.\d{2}$/`), so the deeplink amount and
+ * the decrypted-payload amount compare byte-for-byte.
+ *
+ * Never rounds: "12.345", "1e3", " 7" and "-1" throw, so the cheque asks for
+ * exactly the amount the sale records. Round to cents before calling this.
  */
 export function normalizeAmount(amount: string): string {
-  const n = Number(amount);
-  if (!Number.isFinite(n) || n < 0) {
+  const match = AMOUNT_INPUT.exec(amount);
+  if (!match) {
     throw new Error(`invalid amount: ${JSON.stringify(amount)}`);
   }
-  if (n > MAX_AMOUNT) {
+  const units = BigInt(match[1]);
+  const cents = (match[2] ?? "").padEnd(2, "0");
+  if (units * 100n + BigInt(cents) > BigInt(MAX_AMOUNT) * 100n) {
     throw new Error(`amount exceeds max ${MAX_AMOUNT}: ${amount}`);
   }
-  return n.toFixed(2);
+  return `${units}.${cents}`;
 }
 
 export interface PayW3sDeeplinkParams {

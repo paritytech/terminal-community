@@ -7,6 +7,7 @@ import { ArrowLeft, Loader2 } from "lucide-react";
 import { useAssetSymbol } from "@/lib/utils/asset-metadata";
 import { formatAmountFromPlanck } from "@/lib/utils/format";
 import { PUSD_DECIMALS } from "@/lib/utils/asset-ids";
+import { tipPlanck } from "@/lib/payments/tip";
 
 export default function TipsPage() {
   return (
@@ -37,11 +38,10 @@ function TipsPageInner() {
 
   // Picking a tip proceeds straight to payment — no confirm step.
   const pick = (pct: number) => {
-    // Integer planck math: tip = subtotal × pct%. Scale by 100 / divide by 10000.
-    const tipPlanck = (subtotalPlanck * BigInt(Math.round(pct * 100))) / 10000n;
-    const totalPlanck = subtotalPlanck + tipPlanck;
+    const tip = tipPlanck(subtotalPlanck, pct);
+    const totalPlanck = subtotalPlanck + tip;
     const params = new URLSearchParams({ amount: totalPlanck.toString(), source: "items" });
-    if (tipPlanck > 0n) params.set("tip", tipPlanck.toString());
+    if (tip > 0n) params.set("tip", tip.toString());
     router.push(`/terminal?${params.toString()}`);
   };
 

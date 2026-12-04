@@ -102,6 +102,7 @@ describe("normalizeAmount", () => {
     expect(normalizeAmount("12")).toBe("12.00");
     expect(normalizeAmount("12.5")).toBe("12.50");
     expect(normalizeAmount("12.50")).toBe("12.50");
+    expect(normalizeAmount("007.10")).toBe("7.10");
     expect(normalizeAmount("0")).toBe("0.00");
   });
 
@@ -109,6 +110,12 @@ describe("normalizeAmount", () => {
     expect(() => normalizeAmount("10000.01")).toThrow();
     expect(() => normalizeAmount("-1")).toThrow();
     expect(() => normalizeAmount("abc")).toThrow();
+  });
+
+  it("refuses amounts it would have to round or reinterpret", () => {
+    for (const amount of ["13.2038", "1.005", "2.675", "1e3", "0x10", " 7", "", ".5", "5."]) {
+      expect(() => normalizeAmount(amount), amount).toThrow();
+    }
   });
 });
 
