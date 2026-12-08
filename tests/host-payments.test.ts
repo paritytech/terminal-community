@@ -71,6 +71,7 @@ const {
   createClaimHost,
   deriveHostEntropy,
   hostPaymentsAvailable,
+  hostTopUpUnsupported,
   PaymentsUnsupportedError,
   subscribeHostBalance,
   subscribeHostStatements,
@@ -220,9 +221,13 @@ describe("the TrUAPI claim host", () => {
     // Cores before 0.29 answer a V2 message they cannot decode as Unsupported.
     payment.topUp.mockReturnValueOnce(err({ tag: "Unsupported" }));
     const host = await createClaimHost(passthrough);
+    expect(hostTopUpUnsupported()).toBe(false);
     const failure = await host.topUp(1n, [new Uint8Array([1])], deriveTopUpId("pay-u", 1)).catch((e: unknown) => e);
     expect(failure).toBeInstanceOf(PaymentsUnsupportedError);
     expect(failure).not.toBeInstanceOf(TopUpRefusal);
+    expect(classifyTopupError(failure)).toBe("unsupported");
+    // Remembered for the launch: the pre-flight refuses the next sale up front.
+    expect(hostTopUpUnsupported()).toBe(true);
   });
 
   it("passes a link that dropped mid-call through as is: the host may have taken the top-up", async () => {

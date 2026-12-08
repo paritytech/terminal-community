@@ -1,3 +1,4 @@
+import { PaymentsUnsupportedError } from "@/lib/host/payments";
 import { ClaimCancelledError, NotClaimedError, NothingClaimedError, TopUpRefusal } from "./claim";
 
 /**
@@ -11,6 +12,8 @@ import { ClaimCancelledError, NotClaimedError, NothingClaimedError, TopUpRefusal
  *   declined       — the host refused the claim outright
  *   invalid_source — the host could not read the coin keys we passed
  *   host           — the bridge / host app itself was unreachable or busy
+ *   unsupported    — the host answered, but its app version cannot claim
+ *                    coins (a TrUAPI core older than this build's top-up)
  *   cancelled      — we stopped (sale ended)
  *   unknown        — anything else
  */
@@ -20,6 +23,7 @@ export type TopupErrorKind =
   | "declined"
   | "invalid_source"
   | "host"
+  | "unsupported"
   | "cancelled"
   | "unknown";
 
@@ -46,6 +50,7 @@ function textOf(err: unknown): string {
 
 export function classifyTopupError(err: unknown): TopupErrorKind {
   if (err instanceof ClaimCancelledError) return "cancelled";
+  if (err instanceof PaymentsUnsupportedError) return "unsupported";
   if (err instanceof NothingClaimedError || err instanceof NotClaimedError) return "not_claimed";
   if (err instanceof TopUpRefusal) {
     if (err.kind === "InvalidSource") return "invalid_source";
@@ -78,6 +83,8 @@ export function describeTopupFailure(kind: TopupErrorKind): string {
       return "The Polkadot app couldn't read the coins in this payment.";
     case "host":
       return "Lost the connection to the Polkadot app. Open it, then retry.";
+    case "unsupported":
+      return "This Polkadot app build can't take coin payments. Update the app.";
     case "cancelled":
       return "The claim was stopped.";
     default:

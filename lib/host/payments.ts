@@ -52,6 +52,21 @@ export class PaymentsUnsupportedError extends Error {
   }
 }
 
+/**
+ * Set once a top-up came back `Unsupported` in this launch. The balance stream
+ * is V1 and works on any core with the payment bridge, but `topUp` goes out as
+ * V2, which a core before 0.29 does not serve: the pre-flight passes, the QR
+ * goes out, and only the claim finds out. Remembering it lets the pre-flight
+ * refuse the next sale up front instead of letting another customer pay into
+ * a claim that cannot happen. A launch on an updated app starts clean.
+ */
+let topUpUnsupported = false;
+
+/** True once this launch's host answered a top-up `Unsupported`. */
+export function hostTopUpUnsupported(): boolean {
+  return topUpUnsupported;
+}
+
 // ── TrUAPI refusals and interrupts ────────────────────────────────────────
 
 /**
@@ -337,7 +352,9 @@ export async function createClaimHost(
             source: { tag: "Coins", value: { sr25519SecretKeys: keys.map((k) => sdk.toHex(k)) } },
           });
         } catch (error) {
-          throw truApiTopUpRefusal(error);
+          const refusal = truApiTopUpRefusal(error);
+          if (refusal instanceof PaymentsUnsupportedError) topUpUnsupported = true;
+          throw refusal;
         }
       }),
     subscribeTopUpStatus: (topUpId, onStatus) =>

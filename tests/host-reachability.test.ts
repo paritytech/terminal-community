@@ -51,6 +51,18 @@ describe("isHostPaymentsReachable", () => {
     await expect(isHostPaymentsReachable(1000, { subscribeBalance: h.subscribeBalance, online: () => false })).resolves.toBe(false);
     expect(h.subscribeBalance).not.toHaveBeenCalled();
   });
+
+  it("answers 'unsupported' without asking once a top-up came back Unsupported this launch", async () => {
+    // The balance would answer — it does on cores whose V2 top-up this build cannot use.
+    const h = fakeHost((onBalance) => onBalance());
+    await expect(
+      probeHostPayments(1000, { subscribeBalance: h.subscribeBalance, topUpUnsupported: () => true }),
+    ).resolves.toBe("unsupported");
+    expect(h.subscribeBalance).not.toHaveBeenCalled();
+    await expect(
+      probeHostPayments(1000, { subscribeBalance: h.subscribeBalance, topUpUnsupported: () => false }),
+    ).resolves.toBe("reachable");
+  });
 });
 
 describe("probeHostPayments — why it failed", () => {
