@@ -36,9 +36,18 @@ describe("classifyTopupError", () => {
   });
 });
 
+describe("an app build that cannot claim coins", () => {
+  it("is its own kind, and the merchant is told to update rather than that the link dropped", async () => {
+    const { PaymentsUnsupportedError } = await import("@/lib/host/payments");
+    expect(classifyTopupError(new PaymentsUnsupportedError())).toBe("unsupported");
+    expect(describeTopupFailure("unsupported")).toMatch(/Update the app/);
+    expect(describeTopupFailure("unsupported")).not.toMatch(/connection/i);
+  });
+});
+
 describe("describeTopupFailure", () => {
   it("has plain merchant wording for every kind, without host internals", () => {
-    for (const kind of ["timeout", "not_claimed", "declined", "invalid_source", "host", "cancelled", "unknown"] as const) {
+    for (const kind of ["timeout", "not_claimed", "declined", "invalid_source", "host", "unsupported", "cancelled", "unknown"] as const) {
       const text = describeTopupFailure(kind);
       expect(text.length).toBeGreaterThan(10);
       expect(text).not.toMatch(/Detecting|NotClaimed|PaymentTopUpErr|coin set/);

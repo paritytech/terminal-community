@@ -20,7 +20,21 @@ export interface HostConfig {
   storage?: Record<string, unknown>;
   topUpScript?: TopUpScript;
   legacyAccounts: boolean;
+  /**
+   * The wire the host speaks. `codec1`: the native container (host-api 0.12,
+   * the release phones and Desktop). `truapi`: an injected TrUAPI transport,
+   * as the Rust core hosts publish it.
+   */
+  runtime?: HostRuntime;
 }
+
+export type HostRuntime = "codec1" | "truapi";
+
+/** postMessage tag of the product document's TrUAPI hello (fixture.ts → page.ts). */
+export const TRUAPI_CHANNEL = "t3-truapi";
+export type TruApiHello = { channel: typeof TRUAPI_CHANNEL; doc: string };
+/** Control message on the TrUAPI port (frames are Uint8Array; this is a string). */
+export const TRUAPI_RESET = "t3-truapi-reset";
 
 /** A host theme: the light/dark pair, or a named theme as the Polkadot app sends it. */
 export type ThemeInput = "light" | "dark" | { custom: string; variant: "Light" | "Dark" };
@@ -43,7 +57,10 @@ export type TopUpAnswer =
   | "SourceBusy"
   | "InvalidSource"
   | { Unknown: string }
-  | "hang"; // never answer (bridge dropped)
+  | "hang" // never answer (bridge dropped)
+  // TrUAPI only — CallErrors codec 1 has no word for:
+  | { callError: "Unsupported" } // a core that does not serve the V2 top-up (before 0.29)
+  | { callError: "HostFailure"; reason: string }; // the host took the registration, the answer was lost
 
 /** Status script run after an accepted registration. `manual` = only the spec emits. */
 export type TopUpScript = "manual" | Array<{ status: TopUpStatusWire; afterMs: number }>;
@@ -78,4 +95,8 @@ export type HostEvent =
   | { type: "devicePermission"; request: string; granted: boolean }
   | { type: "navigate"; url: string }
   | { type: "preimageSubmit"; key: Hex }
-  | { type: "productLoad"; generation: number };
+  | { type: "productLoad"; generation: number }
+  /** TrUAPI only: a call the test host does not serve, or a frame it could not read. Fails the test. */
+  | { type: "truapiProtocol"; problem: "unhandled" | "undecodable" | "unknownMethod"; detail: string }
+  /** TrUAPI only: the host dropped its connection to the product (host.resetConnection). */
+  | { type: "connectionReset" };

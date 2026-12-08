@@ -28,6 +28,8 @@ import {
 } from "@novasamatech/host-api";
 import { blake2b256 } from "@polkadot-labs/hdkd-helpers";
 import { devRoot, getPublicKey, productSecret, sign } from "./keys";
+import { createTruApiServer, type CallOutcome, type TruApiServer } from "./truapi-server";
+import { TRUAPI_CHANNEL, TRUAPI_RESET, type TruApiHello } from "./protocol";
 import type {
   AccountGetMode,
   BalanceMode,
@@ -100,7 +102,8 @@ const themeSubs = new Set<Sub<CodecType<typeof Theme>>>();
 const balanceSubs = new Set<Sub<{ available: bigint }>>();
 const accountSubs = new Set<Sub<"connected" | "disconnected">>();
 const statementSubs = new Set<Sub<Stmt> & { matches: (s: Stmt) => boolean; topics: Hex[] }>();
-const topUpSubs = new Map<Hex, Set<Sub<Status> & { interruptWith: (e: unknown) => void }>>();
+type StatusInterrupt = "NotFound" | { Unknown: string };
+const topUpSubs = new Map<Hex, Set<Sub<Status> & { interruptWith: (reason: StatusInterrupt) => void }>>();
 const preimageSubs = new Map<Hex, Set<Sub<Uint8Array | null>>>();
 const storageSubs = new Map<string, Set<Sub<{ value: Uint8Array | undefined }>>>();
 
@@ -287,52 +290,23 @@ function wire(container: Container, productId: string): void {
 
   // payments — top up (registration only; the outcome goes over status subscribe)
   container.handlePaymentTopUp(({ into, amount, source, id }, { ok, err }) => {
-    const idHex = hex(id);
-    const record: TopUpRecord = {
-      idHex,
-      amount: amount.toString(),
+    const result = registerTopUp({
+      idHex: hex(id),
+      amount,
       into: into ?? null,
       source:
         source.tag === "Coins" ? { tag: "Coins", keys: source.value.map(hex) }
         : source.tag === "PrivateKey" ? { tag: "PrivateKey", key: hex(source.value) }
         : { tag: "ProductAccount", index: source.value },
-      answer: "accept",
-      statuses: [],
-      terminal: false,
-      at: Date.now(),
-    };
-    const forced = topUpAnswers[0];
-    if (forced && --forced.times <= 0) topUpAnswers.shift();
-    const answer: TopUpAnswer = forced?.answer ?? "accept";
-
-    // real semantics first, then the forced answer
-    const busy = record.source.tag === "Coins" && [...topUps.values()].some(
-      (t) => !t.terminal && t.source.tag === "Coins" && t.source.keys.some((k) => (record.source as { keys: Hex[] }).keys.includes(k)),
-    );
-    const result =
-      answer === "hang" ? "hang"
-      : topUps.has(idHex) || answer === "AlreadyExists" ? "AlreadyExists"
-      : busy || answer === "SourceBusy" ? "SourceBusy"
-      : answer === "InvalidSource" ? "InvalidSource"
-      : typeof answer === "object" ? "Unknown"
-      : "accept";
-    record.answer = result;
-    emit({ type: "topUp", record });
-    // A forced AlreadyExists means "the host already has this registration":
-    // keep it, so the product's follow-up status subscribe finds it.
-    if (result === "AlreadyExists" && !topUps.has(idHex)) {
-      topUps.set(idHex, { ...record, answer: "accept" });
-      runScript(idHex);
-    }
-    switch (result) {
+    });
+    switch (result.kind) {
       case "hang": return new Promise<never>(() => {});
       case "AlreadyExists": return err(new PaymentTopUpErr.AlreadyExists());
       case "SourceBusy": return err(new PaymentTopUpErr.SourceBusy());
       case "InvalidSource": return err(new PaymentTopUpErr.InvalidSource());
-      case "Unknown": return err(new PaymentTopUpErr.Unknown({ reason: (answer as { Unknown: string }).Unknown }));
+      case "Unknown": return err(new PaymentTopUpErr.Unknown({ reason: result.reason }));
+      case "Unsupported": case "HostFailure": throw new Error("unreachable: TrUAPI-only answer");
     }
-    topUps.set(idHex, record);
-    runScript(idHex);
     return ok(undefined);
   });
 
@@ -350,12 +324,340 @@ function wire(container: Container, productId: string): void {
     if (record.terminal) return () => {};
     const set = topUpSubs.get(idHex) ?? new Set();
     topUpSubs.set(idHex, set);
-    const off = track(set, { gen: generation, send, interruptWith: interrupt as (e: unknown) => void });
+    const off = track(set, {
+      gen: generation,
+      send,
+      interruptWith: (r: StatusInterrupt) =>
+        (interrupt as (e: unknown) => void)(
+          r === "NotFound" ? new PaymentTopUpStatusErr.NotFound() : new PaymentTopUpStatusErr.Unknown({ reason: r.Unknown }),
+        ),
+    });
     return () => {
       off();
       emit({ type: "topUpStatusUnsubscribe", idHex });
     };
   });
+}
+
+// ── wiring: TrUAPI ───────────────────────────────────────────────────────
+// The same host, spoken over the TrUAPI wire (./truapi-server.ts): every
+// handler reads and writes the state above, so a spec drives both runtimes
+// through one control surface. Values cross as hex here where codec 1 uses
+// bytes; error tags are the TrUAPI ones.
+type TruIndex = { tag: "Index"; value: number } | { tag: "Raw"; value: string };
+type TruStmt = {
+  proof: { tag: string; value: unknown };
+  decryptionKey?: string;
+  expiry?: bigint;
+  channel?: string;
+  topics: string[];
+  data?: string;
+};
+
+const truIndex = (i: TruIndex): Parameters<typeof derivationIndexBytes>[0] =>
+  i.tag === "Index" ? { tag: "Index", value: i.value } : ({ tag: "Raw", value: unhex(i.value) } as never);
+const ok = (value: unknown = undefined): CallOutcome => ({ ok: value });
+const domain = (tag: string, value?: unknown): CallOutcome => ({ domain: { tag, value } });
+const unknownErr = (reason: string): CallOutcome => domain("Unknown", { reason });
+
+/** Bytes ↔ hex, deep, for statement proofs (whose variants differ only in field names). */
+function mapBytes(v: unknown, toTru: boolean): unknown {
+  if (toTru && v instanceof Uint8Array) return hex(v);
+  if (!toTru && typeof v === "string" && /^0x([0-9a-f]{2})*$/i.test(v)) return unhex(v);
+  if (Array.isArray(v)) return v.map((x) => mapBytes(x, toTru));
+  if (v && typeof v === "object" && !(v instanceof Uint8Array)) {
+    return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, k === "tag" ? x : mapBytes(x, toTru)]));
+  }
+  return v;
+}
+const stmtToTru = (s: Stmt): TruStmt => ({
+  proof: mapBytes(s.proof, true) as TruStmt["proof"],
+  decryptionKey: s.decryptionKey && hex(s.decryptionKey),
+  expiry: s.expiry,
+  channel: s.channel && hex(s.channel),
+  topics: s.topics.map(hex),
+  data: s.data && hex(s.data),
+});
+const stmtFromTru = (s: TruStmt): Stmt => ({
+  proof: mapBytes(s.proof, false) as Stmt["proof"],
+  decryptionKey: s.decryptionKey ? unhex(s.decryptionKey) : undefined,
+  expiry: s.expiry,
+  channel: s.channel ? unhex(s.channel) : undefined,
+  topics: s.topics.map(unhex),
+  data: s.data ? unhex(s.data) : new Uint8Array(),
+}) as Stmt;
+const statusToTru = (w: TopUpStatusWire) => {
+  const s = toStatus(w);
+  return { tag: s.tag, value: s.value };
+};
+
+function wireTruApi(server: TruApiServer, productId: string): void {
+  server.handle("SYSTEM_HANDSHAKE", () => ok());
+  server.handle("SYSTEM_FEATURE_SUPPORTED", () => ok({ supported: false }));
+  server.handle("SYSTEM_GET_PRODUCT_CONTEXT", () => ok({ productId }));
+  server.handle("SYSTEM_HOST_INFO", () =>
+    ok({ platform: "Web", name: "Terminal test host", version: "0", truapiVersion: "0" }));
+  server.handle("SYSTEM_NAVIGATE_TO", ({ url }: { url: string }) => {
+    emit({ type: "navigate", url });
+    return ok();
+  });
+
+  // accounts
+  server.subscribe("ACCOUNT_CONNECTION_STATUS_SUBSCRIBE", (_, sink) => {
+    const send = (c: "connected" | "disconnected") => sink.send(c === "connected" ? "Connected" : "Disconnected");
+    send(accountConnected ? "connected" : "disconnected");
+    return track(accountSubs, { gen: generation, send });
+  });
+  server.handle("ACCOUNT_GET_ACCOUNT", ({ productAccountId: { dotNsIdentifier, derivationIndex } }: { productAccountId: { dotNsIdentifier: string; derivationIndex: TruIndex } }) => {
+    const index = truIndex(derivationIndex);
+    emit({ type: "accountGet", productId: dotNsIdentifier, index: JSON.stringify(index) });
+    if (accountGetMode === "hang") return new Promise<never>(() => {});
+    if (!accountConnected || accountGetMode === "NotConnected") return domain("NotConnected");
+    if (accountGetMode === "Rejected") return domain("Rejected");
+    return ok({ account: { publicKey: hex(getPublicKey(productKey(dotNsIdentifier, index))) } });
+  });
+  server.handle("ACCOUNT_GET_LEGACY_ACCOUNTS", () =>
+    ok({ accounts: cfg.legacyAccounts ? [{ publicKey: hex(getPublicKey(root)), name: cfg.root }] : [] }));
+  server.handle("SIGNING_SIGN_RAW", ({ account, payload }: { account: { dotNsIdentifier: string; derivationIndex: TruIndex }; payload: { tag: "Bytes"; value: { bytes: string } } | { tag: "Payload"; value: { payload: string } } }) => {
+    if (!accountConnected) return domain("Rejected");
+    const bytes = payload.tag === "Bytes" ? unhex(payload.value.bytes) : new TextEncoder().encode(payload.value.payload);
+    return ok({ signature: hex(sign(productKey(account.dotNsIdentifier, truIndex(account.derivationIndex)), bytes)) });
+  });
+
+  // theme / locale / storage
+  server.subscribe("THEME_SUBSCRIBE", (_, sink) => {
+    const send = (t: CodecType<typeof Theme>) => sink.send({ name: { tag: t.name.tag, value: t.name.value }, variant: t.variant });
+    send(theme);
+    return track(themeSubs, { gen: generation, send });
+  });
+  server.subscribe("LOCALE_SUBSCRIBE", (_, sink) => { sink.send({ languageTag: "en-US" }); });
+  server.handle("LOCAL_STORAGE_READ", ({ key }: { key: string }) => {
+    if (storageMode === "Unknown") return unknownErr("test: bridge unhealthy");
+    const v = storage.get(key);
+    return ok({ value: v && hex(v) });
+  });
+  server.handle("LOCAL_STORAGE_WRITE", ({ key, value }: { key: string; value: string }) => {
+    if (storageMode !== "ok") emit({ type: "storageWriteRejected", key, mode: storageMode });
+    if (storageMode === "Full") return domain("Full");
+    if (storageMode === "Unknown") return unknownErr("test: bridge unhealthy");
+    const bytes = unhex(value);
+    storage.set(key, bytes);
+    emit({ type: "storageWrite", key });
+    storageSubs.get(key)?.forEach((s) => s.send({ value: bytes }));
+    return ok();
+  });
+  server.handle("LOCAL_STORAGE_CLEAR", ({ key }: { key: string }) => {
+    storage.delete(key);
+    storageSubs.get(key)?.forEach((s) => s.send({ value: undefined }));
+    return ok();
+  });
+  server.subscribe("LOCAL_STORAGE_SUBSCRIBE", ({ key }: { key: string }, sink) => {
+    const send = ({ value }: { value: Uint8Array | undefined }) => sink.send({ value: value && hex(value) });
+    send({ value: storage.get(key) });
+    const set = storageSubs.get(key) ?? new Set();
+    storageSubs.set(key, set);
+    return track(set, { gen: generation, send });
+  });
+
+  server.handle("ENTROPY_DERIVE", ({ context }: { context: string }) => {
+    emit({ type: "entropy", keyHex: context.toLowerCase() as Hex });
+    if (entropyMode === "error") return unknownErr("test: no entropy");
+    return ok({ entropy: hex(deriveProductEntropy(root.slice(0, 32), productId, unhex(context))) });
+  });
+
+  // permissions — a TrUAPI core gates StatementSubmit/PreimageSubmit itself;
+  // the product may also ask up front.
+  server.handle("PERMISSIONS_REQUEST_REMOTE_PERMISSION", ({ permission }: { permission: { tag: string } }) => {
+    const granted = permissionAnswers.get(permission.tag) ?? true;
+    emit({ type: "permission", tag: permission.tag, granted });
+    return ok({ granted });
+  });
+  server.handle("PERMISSIONS_REQUEST_DEVICE_PERMISSION", (request: string) => {
+    const granted = devicePermissionAnswers.get(request) ?? true;
+    emit({ type: "devicePermission", request, granted });
+    return ok({ granted });
+  });
+  server.handle("RESOURCE_ALLOCATION_REQUEST", ({ resources }: { resources: Array<{ tag: string }> }) => {
+    emit({ type: "resourceAllocation", resources: resources.map((r) => r.tag) });
+    return ok({ outcomes: resources.map(() => "Allocated") });
+  });
+
+  // statement store
+  server.subscribe("STATEMENT_STORE_SUBSCRIBE", (filter: { tag: "MatchAll" | "MatchAny"; value: string[] }, sink) => {
+    const want = filter.value.map((t) => t.toLowerCase() as Hex);
+    emit({ type: "statementSubscribe", filter: filter.tag, topics: want });
+    const matches = (s: Stmt) => {
+      if (want.length === 0) return true;
+      const have = s.topics.map(hex);
+      return filter.tag === "MatchAll" ? want.every((t) => have.includes(t)) : want.some((t) => have.includes(t));
+    };
+    let off: (() => void) | null = null;
+    let closed = false;
+    const open = () => {
+      if (closed) return;
+      sink.send({ statements: statements.filter(matches).map(stmtToTru), isComplete: true });
+      off = track(statementSubs, {
+        gen: generation,
+        matches,
+        topics: want,
+        send: (s) => sink.send({ statements: [stmtToTru(s)], isComplete: true }),
+      });
+    };
+    if (statementHold) heldStatementSubscriptions.push(open);
+    else open();
+    return () => {
+      closed = true;
+      off?.();
+      emit({ type: "statementUnsubscribe", topics: want });
+    };
+  });
+  server.handle("STATEMENT_STORE_SUBMIT", (statement: TruStmt) => {
+    if (permissionAnswers.get("StatementSubmit") === false) return { callError: "Denied" };
+    const s = stmtFromTru(statement);
+    statements.push(s);
+    emit({ type: "statementSubmit", topics: s.topics.map(hex) });
+    statementSubs.forEach((sub) => sub.matches(s) && sub.send(s));
+    return ok();
+  });
+
+  // preimages
+  server.handle("PREIMAGE_SUBMIT", (valueHex: string) => {
+    // A core gates the submit on the grant itself, and answers Denied.
+    if (permissionAnswers.get("PreimageSubmit") === false) return { callError: "Denied" };
+    const value = unhex(valueHex);
+    const key = hex(blake2b256(value));
+    preimages.set(key, value);
+    emit({ type: "preimageSubmit", key });
+    preimageSubs.get(key)?.forEach((s) => s.send(value));
+    return ok(key);
+  });
+  server.subscribe("PREIMAGE_LOOKUP_SUBSCRIBE", ({ key }: { key: string }, sink) => {
+    const k = key.toLowerCase() as Hex;
+    emit({ type: "preimageLookup", key: k, found: preimages.has(k) });
+    const send = (v: Uint8Array | null) => sink.send({ value: v ? hex(v) : undefined });
+    send(preimages.get(k) ?? null);
+    const set = preimageSubs.get(k) ?? new Set();
+    preimageSubs.set(k, set);
+    return track(set, { gen: generation, send });
+  });
+
+  // payments — balance
+  server.subscribe("PAYMENT_BALANCE_SUBSCRIBE", (_, sink) => {
+    emit({ type: "balanceSubscribe" });
+    if (balanceMode === "PermissionDenied") return sink.end({ domain: { tag: "PermissionDenied" } });
+    // A core whose app has no payments platform answers Unsupported. The
+    // codec-1 "Not implemented" is a host failing the call rather than
+    // declining it; on TrUAPI that is HostFailure (what a throwing host
+    // handler becomes), and it reads as offline on both wires.
+    if (balanceMode === "Unsupported") return sink.end({ callError: "Unsupported" });
+    if (balanceMode === "NotImplemented") return sink.end({ callError: "HostFailure", reason: "Not implemented" });
+    const send = ({ available }: { available: bigint }) => sink.send({ available });
+    if (balanceMode === "send") send({ available: balance });
+    return track(balanceSubs, { gen: generation, send });
+  });
+
+  // payments — top up
+  server.handle("PAYMENT_TOP_UP", ({ into, amount, source, id }: {
+    into?: number;
+    amount: bigint;
+    id: string;
+    source:
+      | { tag: "Coins"; value: { sr25519SecretKeys: string[] } }
+      | { tag: "PrivateKey"; value: { sr25519SecretKey: string } }
+      | { tag: "ProductAccount"; value: { derivationIndex: TruIndex } };
+  }) => {
+    const result = registerTopUp({
+      idHex: id.toLowerCase() as Hex,
+      amount,
+      into: into ?? null,
+      source:
+        source.tag === "Coins" ? { tag: "Coins", keys: source.value.sr25519SecretKeys.map((k) => k.toLowerCase() as Hex) }
+        : source.tag === "PrivateKey" ? { tag: "PrivateKey", key: source.value.sr25519SecretKey.toLowerCase() as Hex }
+        : { tag: "ProductAccount", index: truIndex(source.value.derivationIndex) },
+    });
+    switch (result.kind) {
+      case "hang": return new Promise<never>(() => {});
+      case "accept": return ok();
+      case "Unknown": return unknownErr(result.reason);
+      case "Unsupported": return { callError: "Unsupported" };
+      case "HostFailure": return { callError: "HostFailure", reason: result.reason };
+      default: return domain(result.kind);
+    }
+  });
+  server.subscribe("PAYMENT_TOP_UP_STATUS_SUBSCRIBE", ({ id }: { id: string }, sink) => {
+    const idHex = id.toLowerCase() as Hex;
+    const record = topUps.get(idHex);
+    emit({ type: "topUpStatusSubscribe", idHex, known: !!record });
+    if (!record) return sink.end({ domain: { tag: "TopUpNotFound" } });
+    const last = record.statuses.at(-1);
+    if (last) sink.send(statusToTru(last));
+    // As in codec 1: after a terminal status the subscription stays open and quiet.
+    if (record.terminal) return;
+    const set = topUpSubs.get(idHex) ?? new Set();
+    topUpSubs.set(idHex, set);
+    const off = track(set, {
+      gen: generation,
+      send: (s: Status) => sink.send({ tag: s.tag, value: s.value }),
+      interruptWith: (r: StatusInterrupt) =>
+        sink.end({ domain: r === "NotFound" ? { tag: "TopUpNotFound" } : { tag: "Unknown", value: { reason: r.Unknown } } }),
+    });
+    return () => {
+      off();
+      emit({ type: "topUpStatusUnsubscribe", idHex });
+    };
+  });
+}
+
+type TopUpResult =
+  | { kind: "accept" | "hang" | "AlreadyExists" | "SourceBusy" | "InvalidSource" | "Unsupported" }
+  | { kind: "Unknown" | "HostFailure"; reason: string };
+
+/** A top-up registration, whichever wire it came over: real host semantics first, then the forced answer. */
+function registerTopUp(input: Pick<TopUpRecord, "idHex" | "into" | "source"> & { amount: bigint }): TopUpResult {
+  const { idHex } = input;
+  const record: TopUpRecord = {
+    idHex,
+    amount: input.amount.toString(),
+    into: input.into,
+    source: input.source,
+    answer: "accept",
+    statuses: [],
+    terminal: false,
+    at: Date.now(),
+  };
+  const forced = topUpAnswers[0];
+  if (forced && --forced.times <= 0) topUpAnswers.shift();
+  const answer: TopUpAnswer = forced?.answer ?? "accept";
+
+  const busy = record.source.tag === "Coins" && [...topUps.values()].some(
+    (t) => !t.terminal && t.source.tag === "Coins" && t.source.keys.some((k) => (record.source as { keys: Hex[] }).keys.includes(k)),
+  );
+  const callError = typeof answer === "object" && "callError" in answer ? answer : null;
+  if (callError && cfg.runtime !== "truapi") throw new Error(`test host: ${callError.callError} is a TrUAPI answer`);
+  const result =
+    answer === "hang" ? "hang"
+    : callError?.callError === "Unsupported" ? "Unsupported"
+    : topUps.has(idHex) || answer === "AlreadyExists" ? "AlreadyExists"
+    : busy || answer === "SourceBusy" ? "SourceBusy"
+    : answer === "InvalidSource" ? "InvalidSource"
+    : typeof answer === "object" && "Unknown" in answer ? "Unknown"
+    : callError?.callError === "HostFailure" ? "HostFailure"
+    : "accept";
+  record.answer = result;
+  emit({ type: "topUp", record });
+  // A forced AlreadyExists means "the host already has this registration":
+  // keep it, so the product's follow-up status subscribe finds it.
+  if (result === "AlreadyExists" && !topUps.has(idHex)) {
+    topUps.set(idHex, { ...record, answer: "accept" });
+    runScript(idHex);
+  }
+  if (result === "Unknown") return { kind: "Unknown", reason: (answer as { Unknown: string }).Unknown };
+  if (result === "accept" || result === "HostFailure") {
+    topUps.set(idHex, record);
+    runScript(idHex);
+  }
+  if (result === "HostFailure") return { kind: "HostFailure", reason: (answer as { reason: string }).reason };
+  return { kind: result };
 }
 
 function runScript(idHex: Hex): void {
@@ -425,11 +727,10 @@ function createControl(iframe: HTMLIFrameElement) {
     queueTopUpAnswer(answer: TopUpAnswer, times = 1) { topUpAnswers.push({ answer, times }); },
     setTopUpScript(script: TopUpScript) { topUpScript = script; },
     emitTopUpStatus,
-    interruptTopUpStatus(idHex: Hex, reason: "NotFound" | { Unknown: string }) {
-      const err = reason === "NotFound" ? new PaymentTopUpStatusErr.NotFound() : new PaymentTopUpStatusErr.Unknown({ reason: reason.Unknown });
+    interruptTopUpStatus(idHex: Hex, reason: StatusInterrupt) {
       const subs = topUpSubs.get(idHex);
       topUpSubs.delete(idHex);
-      subs?.forEach((s) => s.interruptWith(err));
+      subs?.forEach((s) => s.interruptWith(reason));
     },
     forgetTopUp(idHex: Hex) { topUps.delete(idHex); },
     getTopUps(): TopUpRecord[] { return [...topUps.values()]; },
@@ -443,6 +744,11 @@ function createControl(iframe: HTMLIFrameElement) {
     getPreimages(): Array<{ key: Hex; size: number }> { return [...preimages].map(([key, v]) => ({ key, size: v.length })); },
     getPreimage(key: Hex): Hex | null { const v = preimages.get(key.toLowerCase() as Hex); return v ? hex(v) : null; },
     seedPreimage(valueHex: Hex): Hex { const v = unhex(valueHex); const k = hex(blake2b256(v)); preimages.set(k, v); return k; },
+    /** TrUAPI only: drop the link to the product, as a host whose core restarted. */
+    resetConnection() {
+      if (!truApiReset) throw new Error("test host: resetConnection is TrUAPI only");
+      truApiReset();
+    },
     // product lifecycle — host state survives, like a real app restart
     restartProduct(path?: string) {
       // Everything the old document subscribed to goes with it.
@@ -458,13 +764,10 @@ function createControl(iframe: HTMLIFrameElement) {
 }
 
 // ── boot ────────────────────────────────────────────────────────────────
-function boot(): void {
-  const iframe = document.getElementById("product-frame") as HTMLIFrameElement;
-  const url = new URL(cfg.initialPath, cfg.productUrl).href;
+function bootCodec1(iframe: HTMLIFrameElement, url: string, productId: string): void {
   // createIframeProvider assigns iframe.src itself — assign it NOWHERE else,
   // or the product loads twice (test-sdk 0.11 does exactly that).
   const provider = createIframeProvider({ iframe, url });
-  const productId = new URL(cfg.productUrl).host; // what the app reads from location.host
   const container = createContainer(provider, { productId });
   wire(container, productId);
 
@@ -474,7 +777,55 @@ function boot(): void {
     if (direction !== "incoming" || payload.tag !== "host_handshake_request") return;
     emit({ type: "productLoad", generation: ++loads });
   });
+}
 
+/**
+ * The product document's init script (fixture.ts) injects a
+ * `__HOST_API_TRANSPORT__` and hands this page one end of a MessageChannel
+ * per document. Frames cross that port as bytes.
+ */
+let truApiReset: (() => void) | null = null;
+
+function bootTruApi(iframe: HTMLIFrameElement, url: string, productId: string): void {
+  const ports = new Map<string, MessagePort>();
+  const server = createTruApiServer({
+    send: (doc, frame) => ports.get(doc)?.postMessage(frame),
+    onCall: (name, kind) => {
+      if (kind === "unhandled") emit({ type: "truapiProtocol", problem: "unhandled", detail: name });
+    },
+    onProtocolError: (problem, detail) => emit({ type: "truapiProtocol", problem, detail }),
+  });
+  wireTruApi(server, productId);
+  // The host's side of a dropped link: every stream it served ends without a
+  // word, and the product learns of it through its transport's reset.
+  truApiReset = () => {
+    server.dropAll();
+    ports.forEach((p) => p.postMessage(TRUAPI_RESET));
+    emit({ type: "connectionReset" });
+  };
+
+  let loads = 0;
+  window.addEventListener("message", (e: MessageEvent<TruApiHello>) => {
+    if (e.source !== iframe.contentWindow || e.data?.channel !== TRUAPI_CHANNEL) return;
+    const { doc } = e.data;
+    const [port] = e.ports;
+    // Only the newest document is the product; the rest are gone.
+    ports.forEach((p) => p.close());
+    ports.clear();
+    ports.set(doc, port);
+    server.open(doc);
+    emit({ type: "productLoad", generation: ++loads });
+    port.onmessage = (m: MessageEvent<Uint8Array>) => server.receive(doc, m.data);
+  });
+  iframe.src = url;
+}
+
+function boot(): void {
+  const iframe = document.getElementById("product-frame") as HTMLIFrameElement;
+  const url = new URL(cfg.initialPath, cfg.productUrl).href;
+  const productId = new URL(cfg.productUrl).host; // what the app reads from location.host
+  if (cfg.runtime === "truapi") bootTruApi(iframe, url, productId);
+  else bootCodec1(iframe, url, productId);
   window.__T3_HOST__ = createControl(iframe);
 }
 

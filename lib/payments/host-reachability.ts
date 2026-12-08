@@ -15,7 +15,7 @@
  */
 
 import { isInHost } from "@/lib/host/detect";
-import { subscribeHostBalance } from "@/lib/host/payments";
+import { hostTopUpUnsupported, subscribeHostBalance } from "@/lib/host/payments";
 
 export interface HostBalanceSubscription {
   unsubscribe: () => void;
@@ -26,6 +26,8 @@ export interface HostPaymentsProbeDeps {
   subscribeBalance: (onBalance: () => void) => HostBalanceSubscription;
   inHost?: () => boolean;
   online?: () => boolean;
+  /** The host already answered a top-up `Unsupported` in this launch. */
+  topUpUnsupported?: () => boolean;
 }
 
 const defaultDeps = (): HostPaymentsProbeDeps => ({
@@ -36,6 +38,7 @@ const defaultDeps = (): HostPaymentsProbeDeps => ({
   subscribeBalance: (onBalance) => subscribeHostBalance(() => onBalance()),
   inHost: isInHost,
   online: () => typeof navigator === "undefined" || navigator.onLine !== false,
+  topUpUnsupported: hostTopUpUnsupported,
 });
 
 /**
@@ -101,6 +104,9 @@ export async function probeHostPayments(
 ): Promise<HostPaymentsVerdict> {
   if (deps.online && !deps.online()) return "offline";
   if (deps.inHost && !deps.inHost()) return "offline";
+  // A balance answers on cores whose top-up this build cannot use; the claim
+  // already found out, so no further QR goes out on this launch.
+  if (deps.topUpUnsupported?.()) return "unsupported";
 
   return new Promise<HostPaymentsVerdict>((resolve) => {
     let settled = false;

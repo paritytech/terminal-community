@@ -1,5 +1,5 @@
 import { PaymentTopUpErr } from "@novasamatech/host-api";
-import { RequestTimeoutError, SubscriptionError } from "@parity/truapi";
+import { ConnectionResetError, RequestTimeoutError, SubscriptionError } from "@parity/truapi";
 import { setTruApiClient } from "@parity/product-sdk-host/testing";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -48,7 +48,8 @@ const ok = (value?: unknown) => ({
 const err = (error: unknown) => ({
   match: async (_onOk: unknown, onErr: (e: unknown) => unknown) => onErr(error),
 });
-const domain = (tag: string) => ({ tag: "Domain", value: { tag: "V1", value: { tag } } });
+/** A domain error in its message's version envelope: `topUp` answers in V2 (truapi 0.29 on), the subscriptions in V1. */
+const domain = (tag: string, version = "V1") => ({ tag: "Domain", value: { tag: version, value: { tag } } });
 
 const truapi = vi.hoisted(() => ({ on: true }));
 const codec1 = vi.hoisted(() => ({
@@ -70,6 +71,7 @@ const {
   createClaimHost,
   deriveHostEntropy,
   hostPaymentsAvailable,
+  hostTopUpUnsupported,
   PaymentsUnsupportedError,
   subscribeHostBalance,
   subscribeHostStatements,
@@ -173,7 +175,7 @@ describe("the TrUAPI claim host", () => {
   });
 
   it("after a dropped status, reads AlreadyExists as the registration it has and follows it", async () => {
-    payment.topUp.mockReturnValueOnce(ok()).mockReturnValueOnce(err(domain("AlreadyExists")));
+    payment.topUp.mockReturnValueOnce(ok()).mockReturnValueOnce(err(domain("AlreadyExists", "V2")));
     scriptStatuses(
       (s) => s.interrupt({ tag: "HostFailure", value: { reason: "bridge restarted" } }),
       (s) => s.next({ tag: "Claimed", value: { finalized: true } }),
@@ -197,14 +199,51 @@ describe("the TrUAPI claim host", () => {
       payment.topUp.mockReturnValueOnce(err(error));
       return host.topUp(1n, [new Uint8Array([1])], id).catch((e: unknown) => e);
     };
-    for (const kind of ["InvalidSource", "SourceBusy", "AlreadyExists"] as const) {
-      const refusal = await refusedWith(domain(kind));
-      expect(refusal).toBeInstanceOf(TopUpRefusal);
-      expect(refusal).toMatchObject({ kind, name: `PaymentTopUpErr::${kind}` });
+    for (const version of ["V2", "V1"]) {
+      for (const kind of ["InvalidSource", "SourceBusy", "AlreadyExists"] as const) {
+        const refusal = await refusedWith(domain(kind, version));
+        expect(refusal).toBeInstanceOf(TopUpRefusal);
+        expect(refusal).toMatchObject({ kind, name: `PaymentTopUpErr::${kind}` });
+      }
     }
-    const zero = await refusedWith(domain("InvalidAmount"));
+    const zero = await refusedWith(domain("InvalidAmount", "V2"));
     expect(zero).toMatchObject({ kind: "Unknown", reason: "InvalidAmount" });
-    expect(await refusedWith({ tag: "Unsupported" })).toMatchObject({ kind: "Unknown", reason: "Unsupported" });
+    // Only a V2 caller can get it; we send no funding session, so it is not ours to handle.
+    expect(await refusedWith(domain("FundingNotServed", "V2"))).toMatchObject({ kind: "Unknown", reason: "FundingNotServed" });
+    expect(await refusedWith({ tag: "Denied" })).toMatchObject({ kind: "Unknown", reason: "Denied" });
+    expect(await refusedWith({ tag: "MalformedFrame", value: { reason: "bad frame" } })).toMatchObject({
+      kind: "Unknown",
+      reason: "MalformedFrame: bad frame",
+    });
+  });
+
+  it("reads a core that does not serve the V2 top-up as having no payments", async () => {
+    // Cores before 0.29 answer a V2 message they cannot decode as Unsupported.
+    payment.topUp.mockReturnValueOnce(err({ tag: "Unsupported" }));
+    const host = await createClaimHost(passthrough);
+    expect(hostTopUpUnsupported()).toBe(false);
+    const failure = await host.topUp(1n, [new Uint8Array([1])], deriveTopUpId("pay-u", 1)).catch((e: unknown) => e);
+    expect(failure).toBeInstanceOf(PaymentsUnsupportedError);
+    expect(failure).not.toBeInstanceOf(TopUpRefusal);
+    expect(classifyTopupError(failure)).toBe("unsupported");
+    // Remembered for the launch: the pre-flight refuses the next sale up front.
+    expect(hostTopUpUnsupported()).toBe(true);
+  });
+
+  it("passes a link that dropped mid-call through as is: the host may have taken the top-up", async () => {
+    const host = await createClaimHost(passthrough);
+    const dropped = async (failure: { match: (...a: never[]) => Promise<unknown> }) => {
+      payment.topUp.mockReturnValueOnce(failure);
+      return host.topUp(1n, [new Uint8Array([1])], deriveTopUpId("pay-d", 1)).catch((e: unknown) => e);
+    };
+    // The legacy port (cores before trinity #2193) answers the call in flight with HostFailure.
+    const viaPort = await dropped(err({ tag: "HostFailure", value: { reason: "TrUAPI host connection interrupted" } }));
+    expect(viaPort).not.toBeInstanceOf(TopUpRefusal);
+    expect(viaPort).not.toBeInstanceOf(PaymentsUnsupportedError);
+    // The injected transport rejects it with ConnectionResetError.
+    const viaTransport = await dropped({ match: () => Promise.reject(new ConnectionResetError()) });
+    expect(viaTransport).not.toBeInstanceOf(TopUpRefusal);
+    expect(viaTransport).not.toBeInstanceOf(PaymentsUnsupportedError);
   });
 
   it("passes a host that never answered through as is, not as a refusal", async () => {

@@ -26,6 +26,7 @@
 import type { ThemeMode } from "@novasamatech/host-api-wrapper"
 import { DARK_THEMES, type Theme } from "@/theme/theme"
 import { isInHost, onTruApi } from "./detect"
+import { followAcrossInterrupts } from "./resubscribe"
 
 export type HostTheme = ThemeMode
 
@@ -36,7 +37,7 @@ export type HostTheme = ThemeMode
  */
 async function subscribeThemeForActiveCodec(
   onTheme: (theme: HostTheme) => void,
-): Promise<{ unsubscribe: () => void; onInterrupt?: (cb: () => void) => void }> {
+): Promise<{ unsubscribe: () => void; onInterrupt?: (cb: (reason?: unknown) => void) => unknown }> {
   if (await onTruApi()) {
     const { loadHostSdk } = await import("./sdk")
     const provider = await (await loadHostSdk()).getThemeProvider()
@@ -79,27 +80,15 @@ export function hostThemeToChoice(theme: HostTheme): Theme {
 export function subscribeHostTheme(onTheme: (theme: HostTheme) => void): () => void {
   if (!isInHost()) return () => {}
 
-  let stop = () => {}
-  let cancelled = false
-
-  void subscribeThemeForActiveCodec(onTheme)
-    .then((sub) => {
-      if (cancelled) {
-        sub.unsubscribe()
-        return
-      }
-      // A host that stops serving the slot leaves the last applied theme in
-      // place — there is nothing better to switch to.
-      sub.onInterrupt?.(() => console.log("[HostTheme] Subscription interrupted by host"))
-      stop = () => sub.unsubscribe()
-    })
-    .catch((e: unknown) => {
+  // An interrupted theme stream (a reset TrUAPI connection) is opened again;
+  // until it delivers, the last applied theme stays in place.
+  return followAcrossInterrupts<HostTheme>(
+    (deliver) => subscribeThemeForActiveCodec(deliver),
+    onTheme,
+    { label: "HostTheme" },
+    (e: unknown) => {
       // Older hosts don't implement the theme slot — keep the default.
       console.log(`[HostTheme] Subscription unavailable: ${(e as Error)?.message ?? e}`)
-    })
-
-  return () => {
-    cancelled = true
-    stop()
-  }
+    },
+  )
 }
