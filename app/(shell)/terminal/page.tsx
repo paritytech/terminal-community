@@ -51,7 +51,7 @@ import {
   type StoredCartLine,
 } from "@/lib/items/pending-sale";
 import type { ReceiptItem } from "@/lib/receipts/receipt-generator";
-import { journeyTracker, captureError, recordPaymentOutcome } from "@/lib/telemetry";
+import { journeyTracker, breadcrumb, captureError, recordPaymentOutcome } from "@/lib/telemetry";
 import { useAdminQrPayload } from "@/lib/config/admin-qr-binding";
 import {
   MAX_AMOUNT,
@@ -778,6 +778,14 @@ function TerminalPageInner() {
 
   const handleCancelTransaction = () => {
     setShowCancelModal(false);
+    // Logged before the reset ends the sale, so the claim's own last lines
+    // (see useCoinagePayment) read as the merchant's doing, not a crash.
+    breadcrumb("terminal", "merchant cancelled the sale", {
+      paymentId: coinage.paymentId,
+      status: coinage.status,
+      claimStage: coinage.claimStage,
+      claimStalled: coinage.claimStalled,
+    });
     handleReset();
   };
 
