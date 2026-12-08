@@ -1,16 +1,18 @@
 /// <reference types="node" />
 // Playwright side of the Terminal test host: bundles and serves the host page
 // (./page.ts) and gives each test a T3Host to drive it.
-import { test as base, type FrameLocator, type Page } from "@playwright/test";
+import { test as base, expect, type FrameLocator, type Page } from "@playwright/test";
 import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
+import { TRUAPI_CHANNEL, TRUAPI_RESET } from "./protocol";
 import type {
   AccountGetMode,
   BalanceMode,
   HostConfig,
   HostEvent,
+  HostRuntime,
   Hex,
   StorageMode,
   TopUpAnswer,
@@ -176,6 +178,8 @@ export class T3Host {
     throw new Error("T3Host.settle: product frame kept reloading");
   }
   restartProduct(path?: string) { return this.call("restartProduct", path); }
+  /** TrUAPI only: drop the host link, as when the Polkadot app's core restarts. */
+  resetConnection() { return this.call("resetConnection"); }
   setPermission(tag: string, granted: boolean) { return this.call("setPermission", tag, granted); }
   getPreimages() { return this.call<[], Array<{ key: Hex; size: number }>>("getPreimages"); }
   /** The stored bytes for `key`, as 0x-hex, or null. */
@@ -202,9 +206,55 @@ async function decodeQr(png: Buffer): Promise<string> {
 }
 
 // ── fixtures ────────────────────────────────────────────────────────────
-type HostOptions = Partial<Omit<HostConfig, "productUrl">>;
+type HostOptions = Partial<Omit<HostConfig, "productUrl" | "runtime">>;
 
-export const test = base.extend<{ hostOptions: HostOptions; host: T3Host }, { hostServer: { url: string } }>({
+/**
+ * Runs in the product document only (TrUAPI runtime): publish the frame
+ * channel a TrUAPI host injects, and hand the host page the other end of a
+ * MessageChannel. One channel per document, so a reload starts clean.
+ */
+function installTruApiTransport(arg: { productOrigin: string; channel: string; reset: string }): void {
+  if (window === window.top || location.origin !== arg.productOrigin) return;
+  const doc = Math.random().toString(36).slice(2) + Date.now().toString(36);
+  const { port1, port2 } = new MessageChannel();
+  let deliver: ((frame: Uint8Array) => void) | null = null;
+  const early: Uint8Array[] = [];
+  const resets = new Set<(error: Error) => void>();
+  port1.onmessage = (e: MessageEvent<Uint8Array | string>) => {
+    if (e.data === arg.reset) {
+      resets.forEach((r) => r(new Error("test host: connection reset")));
+      return;
+    }
+    const frame = e.data as Uint8Array;
+    if (deliver) deliver(frame);
+    else early.push(frame);
+  };
+  window.parent.postMessage({ channel: arg.channel, doc }, "*", [port2]);
+  (window as unknown as { __HOST_API_TRANSPORT__: unknown }).__HOST_API_TRANSPORT__ = {
+    postMessage: (frame: Uint8Array) => port1.postMessage(frame),
+    subscribe(callback: (frame: Uint8Array) => void) {
+      deliver = callback;
+      early.splice(0).forEach(callback);
+      return () => { if (deliver === callback) deliver = null; };
+    },
+    subscribeReset(callback: (error: Error) => void) {
+      resets.add(callback);
+      return () => void resets.delete(callback);
+    },
+    prepare: () => Promise.resolve(),
+    subscribeConnectionStatus(callback: (s: "connected") => void) {
+      callback("connected");
+      return () => {};
+    },
+  };
+}
+
+export const test = base.extend<
+  { hostOptions: HostOptions; host: T3Host },
+  { hostServer: { url: string }; hostRuntime: HostRuntime }
+>({
+  /** The wire the test host speaks; each Playwright project picks one. */
+  hostRuntime: ["codec1", { option: true, scope: "worker" }],
   hostServer: [async ({}, use) => {
     const { url, server } = await serve(hostHtml(await bundleHostPage()));
     await use({ url });
@@ -213,19 +263,30 @@ export const test = base.extend<{ hostOptions: HostOptions; host: T3Host }, { ho
 
   hostOptions: [{}, { option: true }],
 
-  host: async ({ page, hostServer, hostOptions }, use) => {
+  host: async ({ page, hostServer, hostOptions, hostRuntime }, use) => {
     const host = new T3Host(page);
     const config: HostConfig = {
       productUrl: PRODUCT_URL, initialPath: "/", root: "Bob", theme: "light",
-      balance: "0", legacyAccounts: false, ...hostOptions,
+      balance: "0", legacyAccounts: false, ...hostOptions, runtime: hostRuntime,
     };
     // exposeBinding/addInitScript also reach the product iframe; neither sets
-    // a host marker, so the product's runtime detection is unaffected.
+    // a host marker, so the product's runtime detection is unaffected — except
+    // the TrUAPI transport, which is that runtime's marker.
     await page.exposeBinding("__t3HostEmit", (_src, event: HostEvent) => host.push(event));
     await page.addInitScript((c) => { if (window === window.top) window.__T3_HOST_CONFIG__ = c; }, config);
+    if (hostRuntime === "truapi") {
+      await page.addInitScript(installTruApiTransport, {
+        productOrigin: new URL(PRODUCT_URL).origin,
+        channel: TRUAPI_CHANNEL,
+        reset: TRUAPI_RESET,
+      });
+    }
     await page.goto(hostServer.url);
     await page.waitForFunction(() => !!window.__T3_HOST__);
     await use(host);
+    // The product called something the TrUAPI test host does not serve, or
+    // sent a frame it could not read: the spec ran a degraded path unawares.
+    expect(host.all("truapiProtocol"), "TrUAPI calls the test host did not serve").toEqual([]);
   },
 });
-export { expect } from "@playwright/test";
+export { expect };

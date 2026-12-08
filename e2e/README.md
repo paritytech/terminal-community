@@ -4,6 +4,7 @@
 npm run test:e2e                         # whole suite (starts next dev on :5199 if none is running)
 npx playwright test e2e/payments         # one folder
 npx playwright test e2e/payments/coins-happy.spec.ts --headed
+npx playwright test --project=truapi      # one host wire (codec1 | truapi)
 ```
 
 ## The test host
@@ -20,9 +21,34 @@ container the phones' release builds run. It plays both the phone and the custom
   lock-step with the app's decrypt side.
 
 No chain is served and the app opens no connection of its own, so the run is
-hermetic and tests run in parallel. The TrUAPI runtime is not covered here (its
-test host has no payments); it is covered by `tests/host-payments.test.ts` and on
-devices.
+hermetic and tests run in parallel.
+
+### Two wires, one host
+
+Every spec runs twice, once per Playwright project:
+
+- **`codec1`**: the product talks to `@novasamatech/host-container` 0.12 over
+  postMessage, as on the release phones and Desktop.
+- **`truapi`**: the product finds an injected `__HOST_API_TRANSPORT__`, as the Rust
+  core hosts publish it, and its own `@parity/product-sdk-host` client speaks TrUAPI
+  frames to `e2e/host/truapi-server.ts`. That server decodes them with the codecs of
+  `@parity/truapi` itself (`e2e/host/truapi-wire.gen.ts`), so a wire change in a new
+  release shows up here.
+
+Both wires are served by the same handlers' state in `e2e/host/page.ts`, so specs
+and `T3Host` do not know which one they run on. After bumping `@parity/truapi`,
+regenerate the wire table with `node scripts/gen-truapi-wire-table.mjs`
+(`tests/truapi-wire-table.test.ts` fails until you do).
+
+On the `truapi` project a test also fails if the product called a method the test
+host does not serve, or sent a frame it could not read — otherwise the spec would
+quietly be testing the product's fallback. Specs about the TrUAPI wire alone skip
+the other project with `test.skip(({ hostRuntime }) => hostRuntime !== "truapi")`
+and can use:
+
+- `host.queueTopUpAnswer({ callError: "Unsupported" })` /
+  `{ callError: "HostFailure", reason }`: CallErrors codec 1 has no word for;
+- `host.resetConnection()`: the host drops the link, as when the app's core restarts.
 
 ## Writing a spec
 

@@ -1,6 +1,7 @@
 import { defineConfig, devices } from '@playwright/test';
+import type { HostRuntime } from './e2e/host/protocol';
 
-export default defineConfig({
+export default defineConfig<object, { hostRuntime: HostRuntime }>({
   testDir: './e2e',
   // Every test gets its own test host (e2e/host): host state, storage and
   // payments are per page, and no chain is involved, so tests run in parallel.
@@ -19,10 +20,16 @@ export default defineConfig({
     video: 'on-first-retry',
   },
 
+  // The same specs on both wires the Terminal meets: codec 1 (host-api 0.12,
+  // the release phones and Desktop) and TrUAPI (the Rust core hosts).
   projects: [
     {
-      name: 'chromium',
-      use: { ...devices['Desktop Chrome'] },
+      name: 'codec1',
+      use: { ...devices['Desktop Chrome'], hostRuntime: 'codec1' },
+    },
+    {
+      name: 'truapi',
+      use: { ...devices['Desktop Chrome'], hostRuntime: 'truapi' },
     },
   ],
 

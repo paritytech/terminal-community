@@ -126,8 +126,9 @@ test.describe("coins pre-flight — host has no payments here (Unsupported)", ()
 
 test.describe("coins pre-flight — no balance handler (NotImplemented)", () => {
   // What host-container answers when a host registers no balance handler:
-  // Unknown{reason:"Not implemented"}. That is a bridge that can't settle, not
-  // a runtime without payments, so it reads as offline.
+  // Unknown{reason:"Not implemented"}; on TrUAPI the same missing bridge fails
+  // the call (HostFailure). That is a bridge that can't settle, not a runtime
+  // without payments, so it reads as offline.
   test.use({ hostOptions: { balanceMode: "NotImplemented" } });
 
   test("a host with no balance handler gets the offline copy, not the unsupported one", async ({ host }) => {
