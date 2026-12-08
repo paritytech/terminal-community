@@ -23,7 +23,12 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import { createClaimHost, subscribeHostStatements, type HostStatementsPage } from "@/lib/host/payments";
+import {
+  createClaimHost,
+  PaymentsUnsupportedError,
+  subscribeHostStatements,
+  type HostStatementsPage,
+} from "@/lib/host/payments";
 
 import { detectHostEnvironment } from "@/lib/host";
 import { recordCoinagePaymentPhase } from "@/lib/telemetry";
@@ -521,7 +526,8 @@ export function useCoinagePayment(
               attempt,
               followed,
               settled: creditedNothing(err),
-              refusedByHost: err instanceof TopUpRefusal || notSent,
+              // A host that has no payments took nothing either.
+              refusedByHost: err instanceof TopUpRefusal || err instanceof PaymentsUnsupportedError || notSent,
             });
             lastFailure = kind;
           } finally {

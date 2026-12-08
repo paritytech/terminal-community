@@ -16,12 +16,16 @@
  *
  * On the TrUAPI runtime everything goes through `@parity/product-sdk-host`
  * (`getPaymentManager`, `getStatementStore`, `deriveEntropy`) — the SDK is the
- * product-facing layer over `@parity/truapi`, and on a host that publishes
- * its own client the SDK adopts it, so the wire always matches the host. Core
- * 0.26 (trinity-user-agents #1314, #1337, #1338; nightlies from 2026-10-20)
- * gives `payment.topUp` the codec-1 contract: a 32-byte id, then
+ * product-facing layer over `@parity/truapi`. It encodes every frame itself
+ * and hands them to the host's `__HOST_API_TRANSPORT__` (cores from trinity
+ * #2193) or its legacy `__HOST_API_PORT__`, so the terminal speaks the
+ * protocol version it was built with whatever core the host runs. Core 0.26
+ * (trinity-user-agents #1314, #1337, #1338; nightlies from 2026-10-20) gives
+ * `payment.topUp` the codec-1 contract: a 32-byte id, then
  * `subscribeTopUpStatus(id)` with the same five statuses. So the claim, its
  * retry and the background finality watcher run unchanged on both clients.
+ * `topUp` itself goes out as its V2 message (truapi 0.29 on); its answers and
+ * refusals come back in that version's envelope.
  *
  * Refusals are mapped onto claim.ts's own `TopUpRefusal`, and subscription
  * interrupts are unwrapped to the host's typed reason, so nothing above this
@@ -55,8 +59,10 @@ export class PaymentsUnsupportedError extends Error {
  * interrupts arrives as a `SubscriptionError` whose message is only
  * "Subscription interrupted" — the typed reason hangs off `.reason`. A failed
  * SDK call throws an `Error` with the host's payload on `.cause`. Either way
- * the payload is the core's `CallError`, with a domain error inside a version
- * envelope: `{ tag: "Domain", value: { tag: "V1", value: { tag: "AlreadyExists" } } }`.
+ * the payload is the core's `CallError`, with a domain error inside the
+ * envelope of the message's version:
+ * `{ tag: "Domain", value: { tag: "V2", value: { tag: "AlreadyExists" } } }`.
+ * Every version is unwrapped: `topUp` is V2, its status subscription still V1.
  */
 function hostAnswer(error: unknown): unknown {
   let node = error;
@@ -68,7 +74,12 @@ function hostAnswer(error: unknown): unknown {
       continue;
     }
     const tagged = node as { tag?: unknown; value?: unknown } | null | undefined;
-    if (tagged && typeof tagged === "object" && (tagged.tag === "Domain" || tagged.tag === "V1")) {
+    if (
+      tagged &&
+      typeof tagged === "object" &&
+      typeof tagged.tag === "string" &&
+      (tagged.tag === "Domain" || /^V\d+$/.test(tagged.tag))
+    ) {
       node = tagged.value;
       continue;
     }
@@ -100,17 +111,22 @@ function isHostRefusal(error: unknown): boolean {
 
 /**
  * A TrUAPI top-up failure as claim.ts reads it. A typed refusal becomes a
- * `TopUpRefusal` (`InvalidAmount` has no kind of its own and reads as
- * `Unknown`, with the host's words kept for the log). Anything else — a
- * timeout, a dropped link, an undecodable reply — is not a refusal: the host
- * may well have taken the top-up, so the original error goes through as is,
- * exactly like the codec-1 path. A `TypeError` means the host's client has no
- * such call — a core from before the payment bridge.
+ * `TopUpRefusal` (`InvalidAmount` and `FundingNotServed` have no kind of
+ * their own and read as `Unknown`, with the host's words kept for the log).
+ * Anything else — a timeout, a dropped link (`ConnectionResetError`), an
+ * undecodable reply — is not a refusal: the host may well have taken the
+ * top-up, so the original error goes through as is, exactly like the codec-1
+ * path. So does the legacy port's `HostFailure` ("TrUAPI host connection
+ * interrupted"), which is a typed answer about the link, not the top-up.
+ * `Unsupported` is a core that does not serve this message (`topUp` V2 needs
+ * core 0.29), and a `TypeError` a host client without the call at all.
  */
 function truApiTopUpRefusal(error: unknown): unknown {
   if (error instanceof TypeError) return new PaymentsUnsupportedError();
   if (!isHostRefusal(error)) return error;
   const { tag, reason } = describeRefusal(error);
+  if (tag === "HostFailure") return error;
+  if (tag === "Unsupported") return new PaymentsUnsupportedError();
   return REFUSAL_KINDS.has(tag) ? new TopUpRefusal(tag as TopUpRefusalKind) : new TopUpRefusal("Unknown", reason);
 }
 

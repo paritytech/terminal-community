@@ -10,9 +10,9 @@
  *   codec 1  `@novasamatech/host-api-wrapper` — the native container, still
  *            what every release build of the phone apps, Desktop and dot.li
  *            run.
- *   TrUAPI   `@parity/product-sdk-host` over the TrUAPI Rust core — Android
- *            debug builds and iOS nightly. The SDK uses the client the host
- *            publishes, so the codec (2 or 3) is the host's (see ./sdk.ts).
+ *   TrUAPI   `@parity/product-sdk-host` over the TrUAPI Rust core — the
+ *            nightly phone builds. The SDK encodes its own frames over the
+ *            channel the host injects (see ./sdk.ts).
  *
  * Everything above this module asks for `getAccountsPort()` and gets the same
  * shape either way. Which client backs it is decided once per launch by
@@ -27,6 +27,7 @@
 
 import type { AccountsProvider } from "@parity/product-sdk-host"
 import { awaitHostRuntime, isInHost } from "./detect"
+import { followAcrossInterrupts } from "./resubscribe"
 import { loadHostSdk } from "./sdk"
 
 /**
@@ -108,10 +109,14 @@ async function createTruApiPort(): Promise<HostAccountsPort | null> {
       }
     },
     subscribeConnectionStatus(onStatus) {
-      const sub = accounts.subscribeAccountConnectionStatus((status: unknown) =>
-        onStatus(String(status).toLowerCase() === "connected"),
+      // Reopened after a connection reset, so the account state follows the
+      // host again instead of freezing at its last value.
+      return followAcrossInterrupts<unknown>(
+        (deliver) => accounts.subscribeAccountConnectionStatus(deliver),
+        (status) => onStatus(String(status).toLowerCase() === "connected"),
+        { label: "Host" },
+        (error) => console.warn("[Host] account status unavailable:", error),
       )
-      return () => sub.unsubscribe()
     },
   }
 }

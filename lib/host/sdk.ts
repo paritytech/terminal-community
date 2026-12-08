@@ -17,16 +17,18 @@
  * terminal has to carry both and pick one per launch. `awaitHostRuntime()`
  * makes that choice once (lib/host/detect.ts) and every host module follows it.
  *
- * Between TrUAPI versions:
- *   - Cores from trinity #872 to #2193 build the client inside the page and
- *     publish it on `window.__HOST_API_CLIENT__`. `@parity/truapi` 0.26 uses
- *     that client instead of opening its own.
- *   - Cores from #2193 on publish `window.__HOST_API_TRANSPORT__` for SDKs
- *     from 0.32 on. For older SDKs like ours they keep a legacy
- *     `__HOST_API_PORT__`, over which the SDK encodes its own frames.
- *   - Cores before #872 (0.16 and its era) publish neither. They get this
- *     SDK's own codec-3 client, which they cannot answer, so they are not
- *     supported.
+ * Between TrUAPI versions (the SDK is 0.37, over `@parity/truapi` 0.33):
+ *   - Cores from trinity #2193 on (core 0.32, nightlies from 2026-11-19)
+ *     publish `window.__HOST_API_TRANSPORT__`, a frame channel the host keeps
+ *     alive across reconnects. The SDK encodes its own frames over it.
+ *   - Cores from #872 to #2193 publish `window.__HOST_API_CLIENT__`, which
+ *     SDKs from 0.35 no longer adopt, and a legacy `__HOST_API_PORT__`, over
+ *     which this SDK encodes its own frames. Those cores answer only the
+ *     message versions they know: `payment.topUp` V2 needs core 0.29 and
+ *     `signing.createTransaction` V2 core 0.30, and older cores answer them
+ *     `Unsupported` (lib/host/payments.ts reads that as "no payments").
+ *   - Cores before #872 (0.16 and its era) publish neither, and cannot
+ *     answer this SDK's codec-3 frames, so they are not supported.
  *
  * **Everything here is loaded lazily, and that is load-bearing.** Both
  * clients claim `window.__HOST_API_PORT__.onmessage` the moment their
