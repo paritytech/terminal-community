@@ -4,7 +4,7 @@
 npm run test:e2e                         # whole suite (starts next dev on :5199 if none is running)
 npx playwright test e2e/payments         # one folder
 npx playwright test e2e/payments/coins-happy.spec.ts --headed
-npx playwright test --project=truapi      # one host wire (codec1 | truapi)
+npx playwright test --project=truapi      # one host wire (codec1 | truapi | truapi-web)
 ```
 
 ## The test host
@@ -23,9 +23,9 @@ container the phones' release builds run. It plays both the phone and the custom
 No chain is served and the app opens no connection of its own, so the run is
 hermetic and tests run in parallel.
 
-### Two wires, one host
+### Three wires, one host
 
-Every spec runs twice, once per Playwright project:
+Every spec runs three times, once per Playwright project:
 
 - **`codec1`**: the product talks to `@novasamatech/host-container` 0.12 over
   postMessage, as on the release phones and Desktop.
@@ -34,16 +34,24 @@ Every spec runs twice, once per Playwright project:
   frames to `e2e/host/truapi-server.ts`. That server decodes them with the codecs of
   `@parity/truapi` itself (`e2e/host/truapi-wire.gen.ts`), so a wire change in a new
   release shows up here.
+- **`truapi-web`**: TrUAPI as a web host serves it — dot.li, through
+  `@parity/truapi-host` `createIframeHost`. Nothing is injected: the product asks
+  its parent with `truapi-ready` and is handed a MessagePort in `truapi-init`
+  (lib/host/detect.ts). The host also runs the product under an id that is not the
+  frame's own host (`terminal.paseo`, as dot.li does for `terminal.app.paseo.li`),
+  so a product that asked for its account under `location.host` gets nothing.
 
-Both wires are served by the same handlers' state in `e2e/host/page.ts`, so specs
+All wires are served by the same handlers' state in `e2e/host/page.ts`, so specs
 and `T3Host` do not know which one they run on. After bumping `@parity/truapi`,
 regenerate the wire table with `node scripts/gen-truapi-wire-table.mjs`
 (`tests/truapi-wire-table.test.ts` fails until you do).
 
-On the `truapi` project a test also fails if the product called a method the test
+On the TrUAPI projects a test also fails if the product called a method the test
 host does not serve, or sent a frame it could not read — otherwise the spec would
 quietly be testing the product's fallback. Specs about the TrUAPI wire alone skip
-the other project with `test.skip(({ hostRuntime }) => hostRuntime !== "truapi")`
+the other projects with `test.skip(({ hostRuntime }) => hostRuntime !== "truapi")`
+(or `!speaksTruApi(hostRuntime)` from `e2e/host/protocol.ts` for anything both
+TrUAPI projects serve)
 and can use:
 
 - `host.queueTopUpAnswer({ callError: "Unsupported" })` /

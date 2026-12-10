@@ -91,16 +91,88 @@ function hasTruApiMarker(win: HostGlobals): boolean {
  * from #872 to #2193, `localhost` when only the bootstrap marker is left.
  * `null` off TrUAPI. For diagnostics only — nothing picks a client by it.
  */
-export function truApiChannel(): "transport" | "client" | "localhost" | null {
+export function truApiChannel(): "transport" | "client" | "localhost" | "iframe" | null {
   const win = hostGlobals()
   if (!win) return null
   if (win.__HOST_API_TRANSPORT__ != null) return "transport"
   if (win.__HOST_API_CLIENT__ != null) return "client"
   if (win.__truapi_localhost != null) return "localhost"
+  if (iframePortAdopted) return "iframe"
   return null
 }
 
 export type HostRuntime = "truapi" | "native"
+
+/**
+ * How long a framed product waits for a TrUAPI web host to answer before it
+ * settles on codec 1. dot.li answers in one round trip: its listener is up
+ * before the frame exists and its port is made in advance.
+ */
+export const IFRAME_PROBE_MS = 1500
+
+/** Set when a TrUAPI web host handed this frame its port (see below). */
+let iframePortAdopted = false
+
+/**
+ * Ask a framing host whether it speaks TrUAPI, loading neither client.
+ *
+ * A TrUAPI web host (`@parity/truapi-host` `createIframeHost`, which dot.li
+ * runs since it dropped codec 1 in dotli-community #86, 2026-09-28) never
+ * speaks first. It answers a `{type: "truapi-ready"}` message from its frame
+ * with `{type: "truapi-init"}` and a MessagePort. That port goes where the SDK
+ * looks for one (`window.__HOST_API_PORT__`, adopted by `@parity/truapi`'s
+ * iframe provider), so the SDK connects over it without asking again.
+ *
+ * A codec-1 frame host (`@novasamatech/host-container`, the e2e codec-1 host)
+ * reads only Uint8Array frames, ignores the question, and the probe runs out
+ * to "native" — the product then starts the codec-1 handshake as before.
+ */
+function probeIframeHost(timeoutMs: number): Promise<HostRuntime> {
+  return new Promise((resolve) => {
+    let parent: Window | null = null
+    try {
+      parent = window.parent
+    } catch {
+      parent = null
+    }
+    if (!parent || parent === window || typeof parent.postMessage !== "function") {
+      resolve("native")
+      return
+    }
+    const target = parent
+    const ancestor = window.location?.ancestorOrigins?.[0]
+    const hostOrigin = ancestor && ancestor !== "null" ? ancestor : null
+
+    const finish = (value: HostRuntime) => {
+      clearInterval(timer)
+      clearTimeout(deadline)
+      window.removeEventListener("message", onMessage)
+      resolve(value)
+    }
+    const onMessage = (event: MessageEvent) => {
+      if (event.source !== target) return
+      if (hostOrigin && event.origin !== hostOrigin) return
+      if ((event.data as { type?: unknown } | null)?.type !== "truapi-init") return
+      const [port] = event.ports ?? []
+      if (!port) return
+      ;(window as HostGlobals).__HOST_API_PORT__ = port
+      iframePortAdopted = true
+      console.log(`[Host] TrUAPI web host answered from ${event.origin || "its frame"}`)
+      finish("truapi")
+    }
+    const ask = () => {
+      try {
+        target.postMessage({ type: "truapi-ready" }, hostOrigin ?? "*")
+      } catch {
+        // A host that cannot be messaged cannot answer either.
+      }
+    }
+    window.addEventListener("message", onMessage)
+    const timer = setInterval(ask, 50)
+    const deadline = setTimeout(() => finish("native"), timeoutMs)
+    ask()
+  })
+}
 
 let runtimePromise: Promise<HostRuntime> | null = null
 
@@ -135,6 +207,7 @@ export async function onTruApi(): Promise<boolean> {
 /** For tests: forget the decided runtime. */
 export function resetHostRuntime(): void {
   runtimePromise = null
+  iframePortAdopted = false
 }
 
 async function detectHostRuntime(timeoutMs: number): Promise<HostRuntime> {
@@ -150,9 +223,8 @@ async function detectHostRuntime(timeoutMs: number): Promise<HostRuntime> {
   const now = settled()
   if (now) return now
   // In an iframe the parent cannot publish anything into this window, so no
-  // marker is coming: the frame host speaks codec 1 (Desktop, dot.li, the e2e
-  // test host). Waiting would only delay every host call by the timeout.
-  if (isIframe()) return "native"
+  // marker is coming. Ask instead: a TrUAPI web host answers at once.
+  if (isIframe()) return probeIframeHost(IFRAME_PROBE_MS)
 
   return new Promise((resolve) => {
     const finish = (value: HostRuntime) => {

@@ -23,12 +23,34 @@ export interface HostConfig {
   /**
    * The wire the host speaks. `codec1`: the native container (host-api 0.12,
    * the release phones and Desktop). `truapi`: an injected TrUAPI transport,
-   * as the Rust core hosts publish it.
+   * as the Rust core phone hosts publish it. `truapi-web`: a TrUAPI web host
+   * as dot.li runs it (`@parity/truapi-host` `createIframeHost`) — nothing
+   * injected, the frame asks with `truapi-ready` and gets a MessagePort.
    */
   runtime?: HostRuntime;
+  /**
+   * Whether the person is signed in to the host (default true). Signed out, a
+   * TrUAPI host answers account requests `NotConnected` until the product's
+   * `requestLogin` (or `host.setAccountConnected(true)`) signs them in.
+   */
+  signedIn?: boolean;
+  /** How the host answers `requestLogin` (TrUAPI only; default "Success"). */
+  loginAnswer?: LoginAnswer;
 }
 
-export type HostRuntime = "codec1" | "truapi";
+export type HostRuntime = "codec1" | "truapi" | "truapi-web";
+export type LoginAnswer = "Success" | "AlreadyConnected" | "Rejected";
+
+/** Whether the host speaks TrUAPI, injected or as a web host. */
+export const speaksTruApi = (runtime: HostRuntime | undefined): boolean =>
+  runtime === "truapi" || runtime === "truapi-web";
+
+/**
+ * The product id a TrUAPI web host runs the frame under: like dot.li, it is
+ * not the frame's own host (`localhost:5199`), so a product that asked under
+ * its `location.host` would get nothing.
+ */
+export const WEB_HOST_PRODUCT_ID = "terminal.paseo";
 
 /** postMessage tag of the product document's TrUAPI hello (fixture.ts → page.ts). */
 export const TRUAPI_CHANNEL = "t3-truapi";
@@ -96,6 +118,8 @@ export type HostEvent =
   | { type: "navigate"; url: string }
   | { type: "preimageSubmit"; key: Hex }
   | { type: "productLoad"; generation: number }
+  /** TrUAPI only: the product asked the host to sign the person in. */
+  | { type: "loginRequest"; answer: LoginAnswer }
   /** TrUAPI only: a call the test host does not serve, or a frame it could not read. Fails the test. */
   | { type: "truapiProtocol"; problem: "unhandled" | "undecodable" | "unknownMethod"; detail: string }
   /** TrUAPI only: the host dropped its connection to the product (host.resetConnection). */

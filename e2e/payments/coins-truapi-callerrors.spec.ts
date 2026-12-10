@@ -1,5 +1,6 @@
 import type { FrameLocator } from "@playwright/test";
 import { test, expect } from "../host/fixture";
+import { speaksTruApi } from "../host/protocol";
 import { bootTerminal, chargeAndPay, enterAmount, storedSales, topUpIdHex, waitForSale } from "../host/flows";
 
 /**
@@ -11,7 +12,7 @@ import { bootTerminal, chargeAndPay, enterAmount, storedSales, topUpIdHex, waitF
  *   HostFailure  — the host's answer was lost; it may well have taken the
  *                  registration, so it is not a refusal
  */
-test.skip(({ hostRuntime }) => hostRuntime !== "truapi", "TrUAPI CallErrors");
+test.skip(({ hostRuntime }) => !speaksTruApi(hostRuntime), "TrUAPI CallErrors");
 
 const UNSUPPORTED_CLAIM = "This Polkadot app build can't take coin payments. Update the app.";
 const UNSUPPORTED_WARNING =

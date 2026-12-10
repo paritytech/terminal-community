@@ -23,7 +23,7 @@
 import { AccountId } from "polkadot-api"
 import type { Account } from "@/lib/web3/types/web3"
 import { WalletProviderType } from "@/lib/web3/types/web3"
-import { getAccountsPort, type HostTxCreator } from "./connection"
+import { getAccountsPort, type HostAccountsPort, type HostLoginOutcome, type HostTxCreator } from "./connection"
 
 export interface HostAccount extends Account {
   /** Signs this account's transactions: pass it to `tx.createSubmitAndWatch`. */
@@ -40,11 +40,19 @@ const accountIdCodec = AccountId()
 const PRODUCT_ACCOUNT_TIMEOUT_MS = 60_000
 
 /**
- * The identifier the host uses to scope our product (dotNS hostname or
- * localhost:PORT). Read from `window.location.host` — matches what
- * `parseLocalhostUrl` / `parseDotNsUrl` produce on the desktop side.
+ * The identifier the host scopes our product by.
+ *
+ * A TrUAPI host says which id it runs the frame under
+ * (`system.getProductContext`), and only that id gets the product's own
+ * accounts — on dot.li the frame's host (`terminal.app.paseo.li`) is not a
+ * product id at all, the core knows it as `terminal.paseo`. Codec-1 hosts
+ * cannot say, and scope by the dotNS hostname or `localhost:PORT` the frame
+ * loads from, which is `window.location.host` — what `parseLocalhostUrl` /
+ * `parseDotNsUrl` produce on the desktop side.
  */
-function getProductIdentifier(): string | null {
+async function getProductIdentifier(port: HostAccountsPort): Promise<string | null> {
+  const fromHost = await port.productId().catch(() => null)
+  if (fromHost) return fromHost
   if (typeof window === "undefined") return null
   return window.location.host || null
 }
@@ -65,11 +73,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  * non-legacy `signPayload` slot.
  */
 async function tryProductAccount(): Promise<HostAccount[] | null> {
-  const identifier = getProductIdentifier()
-  if (!identifier) return null
-
   const port = await getAccountsPort()
   if (!port) return null
+
+  const identifier = await getProductIdentifier(port)
+  if (!identifier) return null
 
   try {
     console.log(`[Host Accounts] getProductAccount("${identifier}", 0) over codec ${port.codec}...`)
@@ -140,6 +148,21 @@ export async function getHostAccounts(): Promise<HostAccount[]> {
   const productResult = await tryProductAccount()
   if (productResult !== null && productResult.length > 0) return productResult
   return (await tryLegacyAccounts()) ?? []
+}
+
+/** Whether this host can be asked to sign the person in (TrUAPI hosts). */
+export async function canRequestHostLogin(): Promise<boolean> {
+  return (await getAccountsPort())?.codec === 2
+}
+
+/** Ask the host to sign the person in to their Polkadot account. */
+export async function requestHostLogin(): Promise<HostLoginOutcome> {
+  const port = await getAccountsPort()
+  if (!port) return "unsupported"
+  console.log("[Host Accounts] Asking the host to sign in…")
+  const outcome = await port.requestLogin()
+  console.log(`[Host Accounts] Sign-in ${outcome}`)
+  return outcome
 }
 
 export function subscribeHostAccounts(

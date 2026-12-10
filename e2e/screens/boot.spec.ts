@@ -1,22 +1,30 @@
 import { test, expect } from "../host/fixture";
 import { bootTerminal, charge, chargeAndPay, enterAmount, storedSales, waitForSale } from "../host/flows";
 import { productPath } from "./screens.helpers";
+import { WEB_HOST_PRODUCT_ID, speaksTruApi } from "../host/protocol";
 
 /**
  * Boot: the splash, the host account handshake and its failure states, the
  * bottom nav, the storage bridge failing, and the host theme.
  */
 
+const NO_ACCOUNT_TITLE = "Connect your Polkadot account";
+/** Codec 1 hosts cannot be asked to sign in: the card sends the person to the app. */
 const NO_ACCOUNT_BODY =
-  "The host returned no account for this terminal. Finish setting up your identity in the Polkadot app, then retry.";
+  "Please connect your Polkadot account to use Terminal. Sign in with the Polkadot app, then tap Retry.";
+/** TrUAPI hosts can open their own sign-in: the card leads with Connect. */
+const SIGN_IN_BODY = "Please connect your Polkadot account to use Terminal.";
 
 test.describe("boot", () => {
-  test("/ shows the splash, then lands on Check out once the account resolves", async ({ host }) => {
+  test("/ shows the splash, then lands on Check out once the account resolves", async ({ host, hostRuntime }) => {
     const frame = host.productFrame();
     await host.next("accountGet", undefined, { timeout: 90_000 });
     const accountAsk = host.all("accountGet")[0];
-    // The product asks for its own product account, scoped to its host.
-    expect(accountAsk.productId).toBe("localhost:5199");
+    // The product asks for its own product account, under the id the host
+    // runs it under: a web host names one that is not the frame's host
+    // (dot.li: `terminal.paseo` for `terminal.app.paseo.li`); elsewhere it is
+    // the frame's host.
+    expect(accountAsk.productId).toBe(hostRuntime === "truapi-web" ? WEB_HOST_PRODUCT_ID : "localhost:5199");
 
     await expect(frame.locator('[data-testid="app-heading"]')).toHaveText("T3RMINAL", { timeout: 90_000 });
     await expect(frame.locator('[data-testid="terminal-header"]')).toBeVisible({ timeout: 90_000 });
@@ -68,15 +76,19 @@ test.describe("boot", () => {
   test.describe("host has no product account", () => {
     test.use({ hostOptions: { accountGetMode: "NotConnected" } });
 
-    test("no product account and no legacy account → 'No merchant account', and Retry reloads", async ({ host }) => {
+    test("no product account and no legacy account → 'Connect your Polkadot account', and Retry reloads", async ({ host, hostRuntime }) => {
       const frame = host.productFrame();
 
       const failed = frame.locator('[data-testid="host-connection-failed"]');
       await expect(failed).toBeVisible({ timeout: 90_000 });
       await expect(failed).toHaveAttribute("data-reason", "no-accounts");
       await expect(failed).toHaveAttribute("role", "alert");
-      await expect(failed).toContainText("No merchant account");
-      await expect(failed).toContainText(NO_ACCOUNT_BODY);
+      await expect(failed).toContainText(NO_ACCOUNT_TITLE);
+      await expect(failed).toContainText(speaksTruApi(hostRuntime) ? SIGN_IN_BODY : NO_ACCOUNT_BODY);
+      await expect(failed).not.toContainText(/merchant/i);
+      await expect(frame.locator('[data-testid="btn-connect-polkadot-account"]')).toHaveCount(
+        speaksTruApi(hostRuntime) ? 1 : 0,
+      );
       await expect(frame.locator('[data-testid="app-heading"]')).toBeVisible();
       await expect(frame.locator('[data-testid="host-connection-pending"]')).toHaveCount(0);
       // It stays on the splash: no route to Check out without an account.
@@ -96,6 +108,54 @@ test.describe("boot", () => {
     });
   });
 
+  test.describe("signed out of a TrUAPI host (dot.li in a fresh browser)", () => {
+    test.skip(({ hostRuntime }) => !speaksTruApi(hostRuntime), "only TrUAPI hosts offer a sign-in");
+
+    test.describe("the person signs in", () => {
+      test.use({ hostOptions: { signedIn: false } });
+
+      test("Connect opens the host's sign-in, and the terminal connects without a reload", async ({ host }) => {
+        const frame = host.productFrame();
+        const failed = frame.locator('[data-testid="host-connection-failed"]');
+        await expect(failed).toHaveAttribute("data-reason", "no-accounts", { timeout: 90_000 });
+        await expect(failed).toContainText(NO_ACCOUNT_TITLE);
+        const loads = host.all("productLoad").length;
+
+        await frame.locator('[data-testid="btn-connect-polkadot-account"]').click();
+        await host.next("loginRequest", undefined, { timeout: 30_000 });
+        await expect(frame.locator('[data-testid="terminal-header"]')).toBeVisible({ timeout: 60_000 });
+        await expect.poll(() => productPath(host)).toBe("/terminal");
+        await expect(failed).toHaveCount(0);
+        // Signed in over the account subscription: no reload.
+        expect(host.all("productLoad").length).toBe(loads);
+      });
+
+      test("signing in through the host's own UI connects the terminal too", async ({ host }) => {
+        const frame = host.productFrame();
+        const failed = frame.locator('[data-testid="host-connection-failed"]');
+        await expect(failed).toHaveAttribute("data-reason", "no-accounts", { timeout: 90_000 });
+        await host.setAccountConnected(true);
+        await expect(frame.locator('[data-testid="terminal-header"]')).toBeVisible({ timeout: 60_000 });
+        await expect(failed).toHaveCount(0);
+      });
+    });
+
+    test.describe("the person cancels the sign-in", () => {
+      test.use({ hostOptions: { signedIn: false, loginAnswer: "Rejected" } });
+
+      test("the card stays, and says the sign-in was cancelled", async ({ host }) => {
+        const frame = host.productFrame();
+        const failed = frame.locator('[data-testid="host-connection-failed"]');
+        await expect(failed).toHaveAttribute("data-reason", "no-accounts", { timeout: 90_000 });
+        await frame.locator('[data-testid="btn-connect-polkadot-account"]').click();
+        await host.next("loginRequest", undefined, { timeout: 30_000 });
+        await expect(frame.locator('[data-testid="host-sign-in-outcome"]')).toHaveText("Sign-in was cancelled.");
+        await expect(failed).toBeVisible();
+        expect(productPath(host)).toBe("/");
+      });
+    });
+  });
+
   test.describe("host never answers the account request", () => {
     test.use({ hostOptions: { accountGetMode: "hang" } });
 
@@ -107,8 +167,8 @@ test.describe("boot", () => {
 
       await host.next("accountGet", undefined, { timeout: 90_000 });
       const pending = frame.locator('[data-testid="host-connection-pending"]');
-      await expect(pending).toHaveText("Connecting to host…", { timeout: 30_000 });
-      await expect(pending).toHaveText("Still connecting to host… the app is taking longer than usual.", {
+      await expect(pending).toHaveText("Connecting your Polkadot account…", { timeout: 30_000 });
+      await expect(pending).toHaveText("Still connecting… the Polkadot app is taking longer than usual.", {
         timeout: 25_000,
       });
       expect(productPath(host)).toBe("/");

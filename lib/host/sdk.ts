@@ -7,11 +7,13 @@
  * Why a second client at all. The wire has two incompatible envelopes and no
  * in-band negotiation between them:
  *
- *   codec 1  `@novasamatech/host-api` 0.12 — the native container that every
- *            release build of the phone apps, Desktop and dot.li still runs.
+ *   codec 1  `@novasamatech/host-api` 0.12 — the native container that the
+ *            release builds of the phone apps and Desktop still run.
  *   TrUAPI   the Rust core — the default in Android debug builds and iOS
- *            nightly. Core 0.16 spoke codec 2; the nightlies built from
- *            trinity-user-agents (core 0.23 on) speak codec 3.
+ *            nightly, and on the dot.li web hosts (codec 1 dropped there in
+ *            dotli-community #86, 2026-09-28). Core 0.16 spoke codec 2; the
+ *            nightlies built from trinity-user-agents (core 0.23 on) speak
+ *            codec 3.
  *
  * A codec-1 client gets no answer from a TrUAPI host and vice versa, so the
  * terminal has to carry both and pick one per launch. `awaitHostRuntime()`
@@ -27,6 +29,10 @@
  *     message versions they know: `payment.topUp` V2 needs core 0.29 and
  *     `signing.createTransaction` V2 core 0.30, and older cores answer them
  *     `Unsupported` (lib/host/payments.ts reads that as "no payments").
+ *   - Web hosts (`@parity/truapi-host` `createIframeHost`, dot.li) publish
+ *     nothing into the frame; they hand it a MessagePort in answer to
+ *     `truapi-ready`. lib/host/detect.ts asks, and leaves the port in
+ *     `__HOST_API_PORT__`, where the SDK's iframe provider adopts it.
  *   - Cores before #872 (0.16 and its era) publish neither, and cannot
  *     answer this SDK's codec-3 frames, so they are not supported.
  *
