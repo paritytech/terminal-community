@@ -52,6 +52,11 @@ export const speaksTruApi = (runtime: HostRuntime | undefined): boolean =>
  */
 export const WEB_HOST_PRODUCT_ID = "terminal.paseo";
 
+/** The product id a host of `runtime` runs the product under (its accounts are derived under it). */
+export function hostProductId(runtime: HostRuntime | undefined, productUrl: string): string {
+  return runtime === "truapi-web" ? WEB_HOST_PRODUCT_ID : new URL(productUrl).host;
+}
+
 /** postMessage tag of the product document's TrUAPI hello (fixture.ts → page.ts). */
 export const TRUAPI_CHANNEL = "t3-truapi";
 export type TruApiHello = { channel: typeof TRUAPI_CHANNEL; doc: string };

@@ -6,7 +6,7 @@ import { blake2b256 } from "@polkadot-labs/hdkd-helpers";
 import type { Page } from "@playwright/test";
 import { devRoot, getPublicKey, productSecret } from "../host/keys";
 import { planck, type StoredSale } from "../host/flows";
-import type { HostConfig } from "../host/protocol";
+import { hostProductId, type HostConfig, type HostRuntime } from "../host/protocol";
 
 const PRODUCT_URL = process.env.E2E_PRODUCT_URL ?? "http://localhost:5199";
 
@@ -29,8 +29,12 @@ function indexBytes(index: number): Uint8Array {
  * address, which is what `normalizeToAssetHubAddress(account.address)` yields.
  * History and Home only show sales whose merchant matches it.
  */
-export function merchantAddressFor(root: HostConfig["root"] = "Bob", index = 0): string {
-  const productId = new URL(PRODUCT_URL).host;
+export function merchantAddressFor(
+  root: HostConfig["root"] = "Bob",
+  index = 0,
+  runtime: HostRuntime = "codec1",
+): string {
+  const productId = hostProductId(runtime, PRODUCT_URL);
   const pub = getPublicKey(productSecret(devRoot(root), productId, indexBytes(index)));
   return encodeAddress(pub, 42);
 }

@@ -29,7 +29,7 @@ import {
 import { blake2b256 } from "@polkadot-labs/hdkd-helpers";
 import { devRoot, getPublicKey, productSecret, sign } from "./keys";
 import { createTruApiServer, type CallOutcome, type TruApiServer } from "./truapi-server";
-import { TRUAPI_CHANNEL, TRUAPI_RESET, WEB_HOST_PRODUCT_ID, speaksTruApi, type TruApiHello } from "./protocol";
+import { TRUAPI_CHANNEL, TRUAPI_RESET, hostProductId, speaksTruApi, type TruApiHello } from "./protocol";
 import type {
   AccountGetMode,
   BalanceMode,
@@ -864,9 +864,11 @@ function bootTruApiWeb(iframe: HTMLIFrameElement, url: string, productId: string
 function boot(): void {
   const iframe = document.getElementById("product-frame") as HTMLIFrameElement;
   const url = new URL(cfg.initialPath, cfg.productUrl).href;
-  const productId = new URL(cfg.productUrl).host; // what the app reads from location.host
+  // The frame's host (what the app reads from location.host), except on a
+  // web host, which names the product itself (dot.li: terminal.paseo).
+  const productId = hostProductId(cfg.runtime, cfg.productUrl);
   if (cfg.runtime === "truapi") bootTruApi(iframe, url, productId);
-  else if (cfg.runtime === "truapi-web") bootTruApiWeb(iframe, url, WEB_HOST_PRODUCT_ID);
+  else if (cfg.runtime === "truapi-web") bootTruApiWeb(iframe, url, productId);
   else bootCodec1(iframe, url, productId);
   window.__T3_HOST__ = createControl(iframe);
 }
