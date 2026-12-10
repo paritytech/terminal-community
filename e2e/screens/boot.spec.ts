@@ -12,7 +12,7 @@ const NO_ACCOUNT_TITLE = "Connect your Polkadot account";
 /** Codec 1 hosts cannot be asked to sign in: the card sends the person to the app. */
 const NO_ACCOUNT_BODY =
   "Please connect your Polkadot account to use Terminal. Sign in with the Polkadot app, then tap Retry.";
-/** TrUAPI hosts can open their own sign-in: the card leads with Connect. */
+/** A browser host (dot.li) opens its own sign-in: the card leads with Connect. */
 const SIGN_IN_BODY = "Please connect your Polkadot account to use Terminal.";
 
 test.describe("boot", () => {
@@ -84,11 +84,11 @@ test.describe("boot", () => {
       await expect(failed).toHaveAttribute("data-reason", "no-accounts");
       await expect(failed).toHaveAttribute("role", "alert");
       await expect(failed).toContainText(NO_ACCOUNT_TITLE);
-      await expect(failed).toContainText(speaksTruApi(hostRuntime) ? SIGN_IN_BODY : NO_ACCOUNT_BODY);
+      const webHost = hostRuntime === "truapi-web";
+      await expect(failed).toContainText(webHost ? SIGN_IN_BODY : NO_ACCOUNT_BODY);
       await expect(failed).not.toContainText(/merchant/i);
-      await expect(frame.locator('[data-testid="btn-connect-polkadot-account"]')).toHaveCount(
-        speaksTruApi(hostRuntime) ? 1 : 0,
-      );
+      // Only a browser host opens a sign-in; a phone's core never does.
+      await expect(frame.locator('[data-testid="btn-connect-polkadot-account"]')).toHaveCount(webHost ? 1 : 0);
       await expect(frame.locator('[data-testid="app-heading"]')).toBeVisible();
       await expect(frame.locator('[data-testid="host-connection-pending"]')).toHaveCount(0);
       // It stays on the splash: no route to Check out without an account.
@@ -108,8 +108,8 @@ test.describe("boot", () => {
     });
   });
 
-  test.describe("signed out of a TrUAPI host (dot.li in a fresh browser)", () => {
-    test.skip(({ hostRuntime }) => !speaksTruApi(hostRuntime), "only TrUAPI hosts offer a sign-in");
+  test.describe("signed out of a browser host (dot.li in a fresh browser)", () => {
+    test.skip(({ hostRuntime }) => hostRuntime !== "truapi-web", "only a browser host opens a sign-in");
 
     test.describe("the person signs in", () => {
       test.use({ hostOptions: { signedIn: false } });
@@ -140,6 +140,33 @@ test.describe("boot", () => {
       });
     });
 
+    test.describe("signed in, but the host gives Terminal no account", () => {
+      test.use({ hostOptions: { accountGetMode: "NotConnected" } });
+
+      test("Connect says so instead of doing nothing, and connects once the host does", async ({ host }) => {
+        const frame = host.productFrame();
+        const failed = frame.locator('[data-testid="host-connection-failed"]');
+        await expect(failed).toHaveAttribute("data-reason", "no-accounts", { timeout: 90_000 });
+        const connect = frame.locator('[data-testid="btn-connect-polkadot-account"]');
+        const asked = host.all("accountGet").length;
+
+        // Already signed in: the host answers AlreadyConnected, no status follows,
+        // so the card asks for the account itself — and says why there is none.
+        await connect.click();
+        await host.next("loginRequest", (e) => e.answer === "AlreadyConnected", { timeout: 30_000 });
+        await expect(frame.locator('[data-testid="host-sign-in-outcome"]')).toContainText("You're signed in", {
+          timeout: 30_000,
+        });
+        expect(host.all("accountGet").length).toBe(asked + 1);
+
+        // The person allows it; the next Connect gets the account.
+        await host.setAccountGetMode("ok");
+        await connect.click();
+        await expect(frame.locator('[data-testid="terminal-header"]')).toBeVisible({ timeout: 60_000 });
+        await expect(failed).toHaveCount(0);
+      });
+    });
+
     test.describe("the person cancels the sign-in", () => {
       test.use({ hostOptions: { signedIn: false, loginAnswer: "Rejected" } });
 
@@ -153,6 +180,30 @@ test.describe("boot", () => {
         await expect(failed).toBeVisible();
         expect(productPath(host)).toBe("/");
       });
+    });
+  });
+
+  test.describe("signing out of the host while Terminal is open", () => {
+    test.skip(({ hostRuntime }) => !speaksTruApi(hostRuntime), "account status on the TrUAPI wire");
+
+    test("a browser host's sign-out brings back the card; a phone keeps its account", async ({ host, hostRuntime }) => {
+      const frame = await bootTerminal(host);
+      const asked = host.all("accountGet").length;
+      await host.setAccountConnected(false);
+      const failed = frame.locator('[data-testid="host-connection-failed"]');
+      if (hostRuntime === "truapi-web") {
+        await expect(failed).toHaveAttribute("data-reason", "no-accounts", { timeout: 30_000 });
+        await expect(frame.locator('[data-testid="btn-connect-polkadot-account"]')).toBeVisible();
+        // Signing back in connects it again, asking the host once.
+        await host.setAccountConnected(true);
+        await expect(frame.locator('[data-testid="terminal-header"]')).toBeVisible({ timeout: 60_000 });
+        await expect(failed).toHaveCount(0);
+        expect(host.all("accountGet").length).toBe(asked + 1);
+      } else {
+        await host.settle({ quietMs: 1_500 });
+        await expect(frame.locator('[data-testid="terminal-header"]')).toBeVisible();
+        await expect(failed).toHaveCount(0);
+      }
     });
   });
 

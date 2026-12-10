@@ -101,6 +101,16 @@ export function truApiChannel(): "transport" | "client" | "localhost" | "iframe"
   return null
 }
 
+/**
+ * True when a TrUAPI web host (dot.li) handed this frame its port. Such a host
+ * runs the core in the browser, and TrUAPI cannot carry the payment platforms
+ * over the browser's host-callback bridge yet (truapi RUNTIME.md): every
+ * balance, payment and top-up call there answers `Unsupported`.
+ */
+export function onTruApiWebHost(): boolean {
+  return iframePortAdopted
+}
+
 export type HostRuntime = "truapi" | "native"
 
 /**

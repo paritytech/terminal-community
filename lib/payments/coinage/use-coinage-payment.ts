@@ -30,7 +30,7 @@ import {
   type HostStatementsPage,
 } from "@/lib/host/payments";
 
-import { detectHostEnvironment, onTruApi } from "@/lib/host";
+import { detectHostEnvironment, onTruApi, onTruApiWebHost } from "@/lib/host";
 import { recordCoinagePaymentPhase } from "@/lib/telemetry";
 import { amountToPlanck, formatAmountFromPlanck } from "@/lib/utils/format";
 import { PUSD_DECIMALS } from "@/lib/utils/asset-ids";
@@ -312,7 +312,7 @@ export function useCoinagePayment(
       setClaimStalled(false);
       if (lastFailure && (book.failedCount() > 0 || heldByCap())) {
         setErrorKind(lastFailure);
-        setError(storageHeld ? STORAGE_REFUSED_COPY : describeTopupFailure(lastFailure));
+        setError(storageHeld ? STORAGE_REFUSED_COPY : describeTopupFailure(lastFailure, { webHost: onTruApiWebHost() }));
         setStatus("error");
       }
     };

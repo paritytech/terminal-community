@@ -421,7 +421,8 @@ function wireTruApi(server: TruApiServer, productId: string): void {
     return ok({ account: { publicKey: hex(getPublicKey(productKey(dotNsIdentifier, index))) } });
   });
   server.handle("ACCOUNT_REQUEST_LOGIN", () => {
-    const answer = cfg.loginAnswer ?? "Success";
+    // As the core: a session that exists already is not opened again.
+    const answer = cfg.loginAnswer ?? (accountConnected ? "AlreadyConnected" : "Success");
     emit({ type: "loginRequest", answer });
     if (answer === "Success") setAccountConnected(true);
     return ok(answer);

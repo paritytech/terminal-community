@@ -16,13 +16,15 @@ const port = {
     derivationIndex,
   })),
   getProductAccountSigner: vi.fn(() => ({}) as never),
-  requestLogin: vi.fn(async () => "connected" as const),
+  requestLogin: vi.fn(async () => "connected" as string),
   getLegacyAccounts: vi.fn(async () => []),
   getLegacyAccountSigner: vi.fn(() => null),
-  subscribeConnectionStatus: vi.fn(() => () => {}),
+  subscribeConnectionStatus: vi.fn((_onStatus: (connected: boolean) => void) => () => {}),
 };
 
 vi.mock("@/lib/host/connection", () => ({ getAccountsPort: async () => port }));
+const webHost = { value: false };
+vi.mock("@/lib/host/detect", () => ({ onTruApiWebHost: () => webHost.value }));
 
 const g = globalThis as { window?: unknown };
 const original = g.window;
@@ -61,18 +63,73 @@ describe("getHostAccounts", () => {
 });
 
 describe("sign-in", () => {
-  it("is offered on TrUAPI hosts only", async () => {
+  it("is offered only on a browser host, which opens one (a phone's core never does)", async () => {
     const { canRequestHostLogin } = await import("@/lib/host/accounts");
-    port.codec = 2;
-    expect(await canRequestHostLogin()).toBe(true);
-    port.codec = 1;
-    expect(await canRequestHostLogin()).toBe(false);
-    port.codec = 2;
+    webHost.value = true;
+    expect(canRequestHostLogin()).toBe(true);
+    webHost.value = false;
+    expect(canRequestHostLogin()).toBe(false);
   });
 
   it("passes the host's answer through", async () => {
     const { requestHostLogin } = await import("@/lib/host/accounts");
-    port.requestLogin.mockResolvedValueOnce("rejected" as never);
-    expect(await requestHostLogin()).toBe("rejected");
+    port.requestLogin.mockResolvedValueOnce("already-connected" as never);
+    expect(await requestHostLogin()).toBe("already-connected");
+  });
+});
+
+describe("getHostAccounts", () => {
+  it("asks the host once for callers that ask at the same time", async () => {
+    port.productId.mockResolvedValue("terminal.paseo");
+    const { getHostAccounts } = await import("@/lib/host/accounts");
+    const [a, b] = await Promise.all([getHostAccounts(), getHostAccounts()]);
+    expect(a).toBe(b);
+    expect(port.getProductAccount).toHaveBeenCalledTimes(1);
+    await getHostAccounts();
+    expect(port.getProductAccount).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("subscribeHostAccounts", () => {
+  const statusOf = () => {
+    const calls = port.subscribeConnectionStatus.mock.calls as unknown as Array<[(c: boolean) => void]>;
+    return calls[calls.length - 1][0];
+  };
+  const flush = () => new Promise((r) => setTimeout(r, 0));
+
+  it("does not ask again on the status a core reports at subscribe time (a declined confirmation stays declined)", async () => {
+    port.productId.mockResolvedValue("terminal.paseo");
+    const { subscribeHostAccounts } = await import("@/lib/host/accounts");
+    const seen: number[] = [];
+    subscribeHostAccounts((accounts) => seen.push(accounts.length));
+    await flush();
+    statusOf()(true);
+    statusOf()(true);
+    await flush();
+    expect(port.getProductAccount).not.toHaveBeenCalled();
+    expect(seen).toEqual([]);
+  });
+
+  it("asks again on a sign-in, and reports none on a sign-out", async () => {
+    port.productId.mockResolvedValue("terminal.paseo");
+    const { subscribeHostAccounts } = await import("@/lib/host/accounts");
+    const seen: number[] = [];
+    subscribeHostAccounts((accounts) => seen.push(accounts.length));
+    await flush();
+    // Signed out at subscribe time: reported, nothing asked.
+    statusOf()(false);
+    await flush();
+    expect(seen).toEqual([0]);
+    expect(port.getProductAccount).not.toHaveBeenCalled();
+    // Signs in: asked once.
+    statusOf()(true);
+    await flush();
+    await flush();
+    expect(port.getProductAccount).toHaveBeenCalledTimes(1);
+    expect(seen).toEqual([0, 1]);
+    // Signs out again.
+    statusOf()(false);
+    await flush();
+    expect(seen).toEqual([0, 1, 0]);
   });
 });

@@ -68,10 +68,17 @@ export function classifyTopupError(err: unknown): TopupErrorKind {
 }
 
 /**
+ * Coin payments on a browser host (dot.li). Its core cannot serve payments
+ * yet, so updating anything on this device would not help.
+ */
+export const WEB_HOST_NO_PAYMENTS =
+  "Coin payments don't work in the browser yet. Open Terminal in the Polkadot app on your phone to take payments.";
+
+/**
  * What the merchant reads on the terminal for a failed claim. Plain words, no
  * host internals — the raw reason goes to the console and telemetry instead.
  */
-export function describeTopupFailure(kind: TopupErrorKind): string {
+export function describeTopupFailure(kind: TopupErrorKind, where: { webHost?: boolean } = {}): string {
   switch (kind) {
     case "timeout":
       return "The coins haven't reached the chain yet. If the Polkadot app is showing a message, dismiss it, then retry.";
@@ -84,7 +91,7 @@ export function describeTopupFailure(kind: TopupErrorKind): string {
     case "host":
       return "Lost the connection to the Polkadot app. Open it, then retry.";
     case "unsupported":
-      return "This Polkadot app build can't take coin payments. Update the app.";
+      return where.webHost ? WEB_HOST_NO_PAYMENTS : "This Polkadot app build can't take coin payments. Update the app.";
     case "cancelled":
       return "The claim was stopped.";
     default:

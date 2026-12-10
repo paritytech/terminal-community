@@ -3,11 +3,12 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query"
 import { useState, useEffect } from "react"
 import { useWeb3Store } from "@/lib/web3/store/use-web3-store"
-import { awaitHostRuntime, isInHost } from "@/lib/host/detect"
+import { awaitHostRuntime, isInHost, onTruApiWebHost } from "@/lib/host/detect"
 import { connectToHost } from "@/lib/host/connection"
-import { canRequestHostLogin, getHostAccounts, subscribeHostAccounts, type HostAccount } from "@/lib/host/accounts"
+import { getHostAccounts, subscribeHostAccounts } from "@/lib/host/accounts"
 import type { HostConnectionState } from "@/lib/host/connection-status"
-import { WalletProviderType, WalletProviderStatus } from "@/lib/web3/types/web3"
+import { WalletProviderType } from "@/lib/web3/types/web3"
+import { applyHostAccount, showNoHostAccount } from "@/lib/web3/host-account"
 
 /**
  * Auto-connects to host wallet when running inside Polkadot Desktop / dot.li /
@@ -19,36 +20,43 @@ import { WalletProviderType, WalletProviderStatus } from "@/lib/web3/types/web3"
  * account is connected (components/host-connection-status.tsx) instead of a
  * "Connecting…" hint that never resolves.
  *
- * A host that answered but gave no account is one the person has not signed
- * in to yet (dot.li in a fresh browser). The flow keeps following the host's
- * account status, so signing in — through the host's own UI or the card's
- * Connect button — connects the terminal without a reload.
+ * The host's account status is followed for the rest of the launch
+ * (lib/host/accounts.ts acts only on a change), so signing in after the
+ * failure card — through the host's own UI or the card's Connect button —
+ * connects the terminal without a reload. Signing out is acted on only on a
+ * browser host (dot.li), whose core broadcasts its session: there a session
+ * can end while the terminal keeps the account a previous launch stored.
+ * Phones keep the account they had, as before.
  */
 function HostAutoConnect() {
-  const { setAccount, setStatus, account } = useWeb3Store()
+  const { account } = useWeb3Store()
 
   useEffect(() => {
     const setHostConnection = (state: HostConnectionState) =>
       useWeb3Store.getState().setHostConnection(state)
 
-    if (account?.provider === WalletProviderType.HostAPI) {
-      setHostConnection({ status: "connected" })
-      return
+    let unsubscribe = () => {}
+    let cancelled = false
+
+    const follow = () => {
+      if (cancelled) return
+      unsubscribe = subscribeHostAccounts((updated) => {
+        if (updated.length > 0) applyHostAccount(updated[0])
+        else if (onTruApiWebHost()) showNoHostAccount()
+      })
     }
 
-    let unsubscribe = () => {}
-
-    const applyAccount = (acc: HostAccount) => {
-      const connected = useWeb3Store.getState().hostConnection.status === "connected"
-      if (!connected) console.log("[HostAutoConnect] Connected:", acc.name, acc.address)
-      setAccount({
-        name: acc.name,
-        address: acc.address,
-        provider: WalletProviderType.HostAPI,
-      })
-      if (!connected) {
-        setStatus(WalletProviderType.HostAPI, WalletProviderStatus.Connected)
-        setHostConnection({ status: "connected" })
+    if (account?.provider === WalletProviderType.HostAPI) {
+      setHostConnection({ status: "connected" })
+      // A stored account on a browser host may have outlived its session.
+      void (async () => {
+        await awaitHostRuntime()
+        if (cancelled || !onTruApiWebHost()) return
+        if (await connectToHost()) follow()
+      })()
+      return () => {
+        cancelled = true
+        unsubscribe()
       }
     }
 
@@ -80,17 +88,11 @@ function HostAutoConnect() {
         const accounts = await getHostAccounts()
         if (accounts.length === 0) {
           console.log("[HostAutoConnect] No accounts from host")
-          const canSignIn = await canRequestHostLogin()
-          setHostConnection({ status: "failed", reason: "no-accounts", canSignIn })
+          showNoHostAccount()
         } else {
-          applyAccount(accounts[0])
+          applyHostAccount(accounts[0])
         }
-
-        // Follow the host's account status either way: a sign-in after the
-        // failure card connects the terminal, a switch updates the account.
-        unsubscribe = subscribeHostAccounts((updated) => {
-          if (updated.length > 0) applyAccount(updated[0])
-        })
+        follow()
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error)
         console.warn("[HostAutoConnect] Connection failed:", detail)
@@ -100,7 +102,10 @@ function HostAutoConnect() {
 
     autoConnect()
 
-    return () => unsubscribe()
+    return () => {
+      cancelled = true
+      unsubscribe()
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
 

@@ -5,8 +5,13 @@ import { Button } from "@/components/ui/button";
 import { useWeb3Store } from "@/lib/web3/store/use-web3-store";
 import { describeHostConnectionFailure } from "@/lib/host/connection-status";
 import { requestHostLogin } from "@/lib/host/accounts";
+import { refreshHostAccount } from "@/lib/web3/host-account";
 
 const SLOW_CONNECT_MS = 15_000;
+/** How long a fresh sign-in may take to reach the account status before the card asks itself. */
+const SIGN_IN_SETTLE_MS = 10_000;
+
+type SignInState = "idle" | "asking" | "rejected" | "failed" | "no-account";
 
 interface HostConnectionHintProps {
   /** `caption` for the splash, `body` for the shell screens' "Welcome" state. */
@@ -26,7 +31,7 @@ interface HostConnectionHintProps {
 export function HostConnectionHint({ size = "body" }: HostConnectionHintProps) {
   const hostConnection = useWeb3Store((state) => state.hostConnection);
   const [slow, setSlow] = useState(false);
-  const [signIn, setSignIn] = useState<"idle" | "asking" | "rejected" | "failed">("idle");
+  const [signIn, setSignIn] = useState<SignInState>("idle");
 
   const connecting = hostConnection.status === "idle" || hostConnection.status === "connecting";
 
@@ -37,6 +42,27 @@ export function HostConnectionHint({ size = "body" }: HostConnectionHintProps) {
     const timer = setTimeout(() => setSlow(true), SLOW_CONNECT_MS);
     return () => clearTimeout(timer);
   }, [connecting]);
+
+  // A fresh sign-in reaches the terminal through the account status
+  // (lib/web3/components/providers/web3-provider.tsx): the card goes away, or
+  // the host still has no account for it and says so again — a new failed
+  // state, which ends the wait here.
+  const [waitingFor, setWaitingFor] = useState<typeof hostConnection | null>(null);
+  useEffect(() => {
+    if (!waitingFor || hostConnection === waitingFor) return;
+    setWaitingFor(null);
+    setSignIn(hostConnection.status === "failed" ? "no-account" : "idle");
+  }, [hostConnection, waitingFor]);
+  // …and if the status never moves, the card asks the host itself.
+  useEffect(() => {
+    if (!waitingFor) return;
+    const timer = setTimeout(async () => {
+      setWaitingFor(null);
+      const found = await refreshHostAccount().catch(() => false);
+      setSignIn(found ? "idle" : "no-account");
+    }, SIGN_IN_SETTLE_MS);
+    return () => clearTimeout(timer);
+  }, [waitingFor]);
 
   const textClass = size === "caption" ? "text-caption text-fg-tertiary" : "text-body-m text-fg-tertiary";
 
@@ -56,8 +82,18 @@ export function HostConnectionHint({ size = "body" }: HostConnectionHintProps) {
   const connect = async () => {
     setSignIn("asking");
     const outcome = await requestHostLogin().catch(() => "failed" as const);
-    // "connected": the account subscription takes it from here.
-    setSignIn(outcome === "rejected" ? "rejected" : outcome === "connected" ? "idle" : "failed");
+    if (outcome === "connected") {
+      // Signed in just now: the account status follows, see above.
+      setWaitingFor(hostConnection);
+      return;
+    }
+    if (outcome === "already-connected") {
+      // Nothing changed at the host, so no status will come: ask again here.
+      const found = await refreshHostAccount().catch(() => false);
+      setSignIn(found ? "idle" : "no-account");
+      return;
+    }
+    setSignIn(outcome === "rejected" ? "rejected" : "failed");
   };
 
   return (
@@ -73,6 +109,11 @@ export function HostConnectionHint({ size = "body" }: HostConnectionHintProps) {
       {signIn === "rejected" && (
         <p className="text-caption text-fg-tertiary" data-testid="host-sign-in-outcome">
           Sign-in was cancelled.
+        </p>
+      )}
+      {signIn === "no-account" && (
+        <p className="text-caption text-fg-tertiary" data-testid="host-sign-in-outcome">
+          You&apos;re signed in, but the Polkadot app gave Terminal no account. Allow it when the app asks, then tap Retry.
         </p>
       )}
       {signIn === "failed" && (

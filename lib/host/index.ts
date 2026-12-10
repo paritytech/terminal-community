@@ -2,6 +2,7 @@ export {
   detectHostEnvironment,
   isInHost,
   onTruApi,
+  onTruApiWebHost,
   type HostEnvironment,
 } from "./detect"
 export {

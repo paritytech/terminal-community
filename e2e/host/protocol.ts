@@ -129,3 +129,10 @@ export type HostEvent =
   | { type: "truapiProtocol"; problem: "unhandled" | "undecodable" | "unknownMethod"; detail: string }
   /** TrUAPI only: the host dropped its connection to the product (host.resetConnection). */
   | { type: "connectionReset" };
+
+/**
+ * What the terminal says when a browser host (`truapi-web`, as dot.li) has no
+ * payments: its core cannot serve them yet, so the phone copy would mislead.
+ */
+export const WEB_HOST_NO_PAYMENTS =
+  "Coin payments don't work in the browser yet. Open Terminal in the Polkadot app on your phone to take payments.";

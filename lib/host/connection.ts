@@ -45,7 +45,14 @@ export interface HostProductAccount {
 }
 
 /** How a sign-in request ended. */
-export type HostLoginOutcome = "connected" | "rejected" | "unsupported" | "failed"
+export type HostLoginOutcome =
+  /** The host signed the person in just now. */
+  | "connected"
+  /** They were signed in already: nothing changed at the host. */
+  | "already-connected"
+  | "rejected"
+  | "unsupported"
+  | "failed"
 
 /** A legacy wallet account, where the host still offers them. */
 export interface HostLegacyAccount {
@@ -93,7 +100,12 @@ async function createTruApiPort(): Promise<HostAccountsPort | null> {
   return {
     codec: 2,
     productId() {
-      productIdPromise ??= askProductId(sdk)
+      // An answer is kept for the launch; a miss is not, so one slow answer
+      // does not send every later lookup to the frame's host.
+      productIdPromise ??= askProductId(sdk).then((id) => {
+        if (id === null) productIdPromise = null
+        return id
+      })
       return productIdPromise
     },
     async getProductAccount(identifier, derivationIndex) {
@@ -118,7 +130,8 @@ async function createTruApiPort(): Promise<HostAccountsPort | null> {
     },
     async requestLogin() {
       return accounts.requestLogin("Connect your Polkadot account to use Terminal").match(
-        (answer): HostLoginOutcome => (answer === "Rejected" ? "rejected" : "connected"),
+        (answer): HostLoginOutcome =>
+          answer === "Rejected" ? "rejected" : answer === "AlreadyConnected" ? "already-connected" : "connected",
         (error): HostLoginOutcome => {
           console.warn("[Host] requestLogin failed:", JSON.stringify(error))
           return "failed"
