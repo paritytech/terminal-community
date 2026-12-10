@@ -1,4 +1,5 @@
 import { test, expect } from "../host/fixture";
+import { WEB_HOST_NO_PAYMENTS, type HostRuntime } from "../host/protocol";
 import type { FrameLocator } from "@playwright/test";
 import type { T3Host } from "../host/fixture";
 import { x25519 } from "@noble/curves/ed25519.js";
@@ -19,8 +20,9 @@ import { bootTerminal, charge, chargeAndPay, enterAmount, hexOf, topicHex, waitF
 
 const OFFLINE_CHARGE = "No connection — can't reach the network to receive the payment. Check WiFi and try again.";
 const OFFLINE_PERIODIC = "Offline — can't reach the network to settle a sale.";
-const UNSUPPORTED =
+const UNSUPPORTED_ON_PHONE =
   "This Polkadot app build can't take coin payments on the TrUAPI runtime. Update the app, or turn off “TrUAPI runtime (products)” in the Debug menu and restart it.";
+const unsupportedCopy = (runtime: HostRuntime) => (runtime === "truapi-web" ? WEB_HOST_NO_PAYMENTS : UNSUPPORTED_ON_PHONE);
 
 const warning = (frame: FrameLocator) => frame.locator('[data-testid="terminal-connectivity-warning"]');
 
@@ -88,7 +90,8 @@ test.describe("coins pre-flight — silent bridge", () => {
 test.describe("coins pre-flight — host has no payments here (Unsupported)", () => {
   test.use({ hostOptions: { balanceMode: "Unsupported" } });
 
-  test("a host without payments on this runtime gets the unsupported copy", async ({ host }) => {
+  test("a host without payments on this runtime gets the unsupported copy", async ({ host, hostRuntime }) => {
+    const UNSUPPORTED = unsupportedCopy(hostRuntime);
     const frame = await bootTerminal(host);
     // The host interrupts at once with PaymentBalanceErr.Unknown{reason:"Unsupported"}:
     // the merchant is told to update the app, not to check WiFi — at boot…
@@ -98,7 +101,8 @@ test.describe("coins pre-flight — host has no payments here (Unsupported)", ()
     await expect(warning(frame)).not.toContainText("WiFi");
   });
 
-  test("once the bridge is back, the next Charge clears the warning and sells", async ({ host }) => {
+  test("once the bridge is back, the next Charge clears the warning and sells", async ({ host, hostRuntime }) => {
+    const UNSUPPORTED = unsupportedCopy(hostRuntime);
     const frame = await bootTerminal(host);
     await chargeRefused(host, frame, "3.30", UNSUPPORTED, 5_000);
 

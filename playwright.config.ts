@@ -20,8 +20,9 @@ export default defineConfig<object, { hostRuntime: HostRuntime }>({
     video: 'on-first-retry',
   },
 
-  // The same specs on both wires the Terminal meets: codec 1 (host-api 0.12,
-  // the release phones and Desktop) and TrUAPI (the Rust core hosts).
+  // The same specs on every wire the Terminal meets: codec 1 (host-api 0.12,
+  // the release phones and Desktop), TrUAPI injected (the Rust core phone
+  // hosts) and TrUAPI as a web host (dot.li).
   projects: [
     {
       name: 'codec1',
@@ -30,6 +31,12 @@ export default defineConfig<object, { hostRuntime: HostRuntime }>({
     {
       name: 'truapi',
       use: { ...devices['Desktop Chrome'], hostRuntime: 'truapi' },
+    },
+    // TrUAPI as a web host serves it (dot.li): nothing injected into the
+    // frame, which asks with `truapi-ready` and gets a MessagePort back.
+    {
+      name: 'truapi-web',
+      use: { ...devices['Desktop Chrome'], hostRuntime: 'truapi-web' },
     },
   ],
 

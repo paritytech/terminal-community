@@ -16,6 +16,23 @@ describe("describeHostConnectionFailure", () => {
     }
   });
 
+  it("talks about the person's Polkadot account, never a merchant account or the host", () => {
+    for (const reason of REASONS) {
+      for (const canSignIn of [false, true]) {
+        const { title, body } = describeHostConnectionFailure(reason, undefined, { canSignIn });
+        expect(`${title} ${body}`).not.toMatch(/merchant|\bhost\b/i);
+      }
+    }
+    expect(describeHostConnectionFailure("no-accounts").title).toBe("Connect your Polkadot account");
+  });
+
+  it("asks for a sign-in in the Polkadot app, unless the card can open the host's own", () => {
+    expect(describeHostConnectionFailure("no-accounts").body).toMatch(/Sign in with the Polkadot app, then tap Retry/);
+    expect(describeHostConnectionFailure("no-accounts", undefined, { canSignIn: true }).body).toBe(
+      "Please connect your Polkadot account to use Terminal.",
+    );
+  });
+
   it("surfaces the thrown message for generic errors, with a fallback", () => {
     expect(describeHostConnectionFailure("error", "No webview port found").body).toBe("No webview port found");
     expect(describeHostConnectionFailure("error", "  ").body).toMatch(/Unexpected error/);

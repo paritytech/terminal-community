@@ -23,7 +23,8 @@
 import { AccountId } from "polkadot-api"
 import type { Account } from "@/lib/web3/types/web3"
 import { WalletProviderType } from "@/lib/web3/types/web3"
-import { getAccountsPort, type HostTxCreator } from "./connection"
+import { getAccountsPort, type HostAccountsPort, type HostLoginOutcome, type HostTxCreator } from "./connection"
+import { onTruApiWebHost } from "./detect"
 
 export interface HostAccount extends Account {
   /** Signs this account's transactions: pass it to `tx.createSubmitAndWatch`. */
@@ -40,11 +41,19 @@ const accountIdCodec = AccountId()
 const PRODUCT_ACCOUNT_TIMEOUT_MS = 60_000
 
 /**
- * The identifier the host uses to scope our product (dotNS hostname or
- * localhost:PORT). Read from `window.location.host` — matches what
- * `parseLocalhostUrl` / `parseDotNsUrl` produce on the desktop side.
+ * The identifier the host scopes our product by.
+ *
+ * A TrUAPI host says which id it runs the frame under
+ * (`system.getProductContext`), and only that id gets the product's own
+ * accounts — on dot.li the frame's host (`terminal.app.paseo.li`) is not a
+ * product id at all, the core knows it as `terminal.paseo`. Codec-1 hosts
+ * cannot say, and scope by the dotNS hostname or `localhost:PORT` the frame
+ * loads from, which is `window.location.host` — what `parseLocalhostUrl` /
+ * `parseDotNsUrl` produce on the desktop side.
  */
-function getProductIdentifier(): string | null {
+async function getProductIdentifier(port: HostAccountsPort): Promise<string | null> {
+  const fromHost = await port.productId().catch(() => null)
+  if (fromHost) return fromHost
   if (typeof window === "undefined") return null
   return window.location.host || null
 }
@@ -65,11 +74,11 @@ function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise
  * non-legacy `signPayload` slot.
  */
 async function tryProductAccount(): Promise<HostAccount[] | null> {
-  const identifier = getProductIdentifier()
-  if (!identifier) return null
-
   const port = await getAccountsPort()
   if (!port) return null
+
+  const identifier = await getProductIdentifier(port)
+  if (!identifier) return null
 
   try {
     console.log(`[Host Accounts] getProductAccount("${identifier}", 0) over codec ${port.codec}...`)
@@ -131,7 +140,22 @@ async function tryLegacyAccounts(): Promise<HostAccount[] | null> {
     return null
   }
 }
-export async function getHostAccounts(): Promise<HostAccount[]> {
+let accountsInFlight: Promise<HostAccount[]> | null = null
+
+/**
+ * The host's accounts for this product. One request at a time: callers that
+ * ask while one is out share its answer, so a sign-in that both the account
+ * status and the Connect button react to asks the host — and the person, who
+ * may have to confirm it — once.
+ */
+export function getHostAccounts(): Promise<HostAccount[]> {
+  accountsInFlight ??= fetchHostAccounts().finally(() => {
+    accountsInFlight = null
+  })
+  return accountsInFlight
+}
+
+async function fetchHostAccounts(): Promise<HostAccount[]> {
   // Product account is the only signing path that goes end-to-end on the
   // current host-api 0.8.x protocol (Polkadot Desktop ≥0.7.5 + Android v2).
   // The legacy `signPayloadWithLegacyAccount` slot is an explicit stub that
@@ -142,16 +166,54 @@ export async function getHostAccounts(): Promise<HostAccount[]> {
   return (await tryLegacyAccounts()) ?? []
 }
 
+/**
+ * Whether the card can offer a sign-in: only a browser host (dot.li) opens
+ * one. On a phone the core is the signing host, whose `requestLogin` never
+ * signs anyone in — the session belongs to the app itself.
+ */
+export function canRequestHostLogin(): boolean {
+  return onTruApiWebHost()
+}
+
+/** Ask the host to sign the person in to their Polkadot account. */
+export async function requestHostLogin(): Promise<HostLoginOutcome> {
+  const port = await getAccountsPort()
+  if (!port) return "unsupported"
+  console.log("[Host Accounts] Asking the host to sign in…")
+  const outcome = await port.requestLogin()
+  console.log(`[Host Accounts] Sign-in ${outcome}`)
+  return outcome
+}
+
+/**
+ * Follow the host's account status. Only a change is acted on: a TrUAPI core
+ * reports the current status as soon as anyone subscribes, and asking for the
+ * account again on that would bring back a confirmation the person may just
+ * have declined. A connect fetches the accounts again; a disconnect reports
+ * none. A first status of "disconnected" is reported too — it asks nothing of
+ * the person, and tells a launch that restored an account that the session
+ * behind it is gone.
+ */
 export function subscribeHostAccounts(
   onAccountsChanged: (accounts: HostAccount[]) => void
 ): () => void {
   let stop = () => {}
   let cancelled = false
+  let last: boolean | undefined
 
   void getAccountsPort().then((port) => {
     if (!port || cancelled) return
     stop = port.subscribeConnectionStatus(async (isConnected) => {
-      onAccountsChanged(isConnected ? await getHostAccounts() : [])
+      if (isConnected === last) return
+      const first = last === undefined
+      last = isConnected
+      if (!isConnected) {
+        onAccountsChanged([])
+        return
+      }
+      if (first) return
+      const accounts = await getHostAccounts()
+      if (!cancelled && last === true) onAccountsChanged(accounts)
     })
   })
 

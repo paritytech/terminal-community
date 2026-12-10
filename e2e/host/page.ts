@@ -29,7 +29,7 @@ import {
 import { blake2b256 } from "@polkadot-labs/hdkd-helpers";
 import { devRoot, getPublicKey, productSecret, sign } from "./keys";
 import { createTruApiServer, type CallOutcome, type TruApiServer } from "./truapi-server";
-import { TRUAPI_CHANNEL, TRUAPI_RESET, type TruApiHello } from "./protocol";
+import { TRUAPI_CHANNEL, TRUAPI_RESET, hostProductId, speaksTruApi, type TruApiHello } from "./protocol";
 import type {
   AccountGetMode,
   BalanceMode,
@@ -73,7 +73,7 @@ const devicePermissionAnswers = new Map<string, boolean>();
 let balance = BigInt(cfg.balance);
 let balanceMode: BalanceMode = cfg.balanceMode ?? "send";
 let theme: CodecType<typeof Theme> = toTheme(cfg.theme);
-let accountConnected = true;
+let accountConnected = cfg.signedIn ?? true;
 let accountGetMode: AccountGetMode = cfg.accountGetMode ?? "ok";
 let storageMode: StorageMode = cfg.storageMode ?? "ok";
 let entropyMode: "derive" | "error" = cfg.entropyMode ?? "derive";
@@ -101,6 +101,10 @@ type Sub<T> = { gen: number; send: (v: T) => void; interrupt?: () => void };
 const themeSubs = new Set<Sub<CodecType<typeof Theme>>>();
 const balanceSubs = new Set<Sub<{ available: bigint }>>();
 const accountSubs = new Set<Sub<"connected" | "disconnected">>();
+function setAccountConnected(c: boolean): void {
+  accountConnected = c;
+  accountSubs.forEach((s) => s.send(c ? "connected" : "disconnected"));
+}
 const statementSubs = new Set<Sub<Stmt> & { matches: (s: Stmt) => boolean; topics: Hex[] }>();
 type StatusInterrupt = "NotFound" | { Unknown: string };
 const topUpSubs = new Map<Hex, Set<Sub<Status> & { interruptWith: (reason: StatusInterrupt) => void }>>();
@@ -416,6 +420,13 @@ function wireTruApi(server: TruApiServer, productId: string): void {
     if (accountGetMode === "Rejected") return domain("Rejected");
     return ok({ account: { publicKey: hex(getPublicKey(productKey(dotNsIdentifier, index))) } });
   });
+  server.handle("ACCOUNT_REQUEST_LOGIN", () => {
+    // As the core: a session that exists already is not opened again.
+    const answer = cfg.loginAnswer ?? (accountConnected ? "AlreadyConnected" : "Success");
+    emit({ type: "loginRequest", answer });
+    if (answer === "Success") setAccountConnected(true);
+    return ok(answer);
+  });
   server.handle("ACCOUNT_GET_LEGACY_ACCOUNTS", () =>
     ok({ accounts: cfg.legacyAccounts ? [{ publicKey: hex(getPublicKey(root)), name: cfg.root }] : [] }));
   server.handle("SIGNING_SIGN_RAW", ({ account, payload }: { account: { dotNsIdentifier: string; derivationIndex: TruIndex }; payload: { tag: "Bytes"; value: { bytes: string } } | { tag: "Payload"; value: { payload: string } } }) => {
@@ -633,7 +644,7 @@ function registerTopUp(input: Pick<TopUpRecord, "idHex" | "into" | "source"> & {
     (t) => !t.terminal && t.source.tag === "Coins" && t.source.keys.some((k) => (record.source as { keys: Hex[] }).keys.includes(k)),
   );
   const callError = typeof answer === "object" && "callError" in answer ? answer : null;
-  if (callError && cfg.runtime !== "truapi") throw new Error(`test host: ${callError.callError} is a TrUAPI answer`);
+  if (callError && !speaksTruApi(cfg.runtime)) throw new Error(`test host: ${callError.callError} is a TrUAPI answer`);
   const result =
     answer === "hang" ? "hang"
     : callError?.callError === "Unsupported" ? "Unsupported"
@@ -686,10 +697,7 @@ function emitTopUpStatus(idHex: Hex, status: TopUpStatusWire): void {
 function createControl(iframe: HTMLIFrameElement) {
   return {
     setTheme(t: ThemeInput) { theme = toTheme(t); themeSubs.forEach((s) => s.send(theme)); },
-    setAccountConnected(c: boolean) {
-      accountConnected = c;
-      accountSubs.forEach((s) => s.send(c ? "connected" : "disconnected"));
-    },
+    setAccountConnected,
     setAccountGetMode(m: AccountGetMode) { accountGetMode = m; },
     getProductAccount(productId: string, index = 0): Hex {
       return hex(getPublicKey(productKey(productId, { tag: "Index", value: index })));
@@ -786,7 +794,7 @@ function bootCodec1(iframe: HTMLIFrameElement, url: string, productId: string): 
  */
 let truApiReset: (() => void) | null = null;
 
-function bootTruApi(iframe: HTMLIFrameElement, url: string, productId: string): void {
+function createTruApiHost(productId: string) {
   const ports = new Map<string, MessagePort>();
   const server = createTruApiServer({
     send: (doc, frame) => ports.get(doc)?.postMessage(frame),
@@ -796,6 +804,20 @@ function bootTruApi(iframe: HTMLIFrameElement, url: string, productId: string): 
     onProtocolError: (problem, detail) => emit({ type: "truapiProtocol", problem, detail }),
   });
   wireTruApi(server, productId);
+  let loads = 0;
+  /** A new document's link: only the newest document is the product; the rest are gone. */
+  const open = (doc: string, port: MessagePort) => {
+    ports.forEach((p) => p.close());
+    ports.clear();
+    ports.set(doc, port);
+    server.open(doc);
+    emit({ type: "productLoad", generation: ++loads });
+  };
+  return { server, ports, open };
+}
+
+function bootTruApi(iframe: HTMLIFrameElement, url: string, productId: string): void {
+  const { server, ports, open } = createTruApiHost(productId);
   // The host's side of a dropped link: every stream it served ends without a
   // word, and the product learns of it through its transport's reset.
   truApiReset = () => {
@@ -804,18 +826,38 @@ function bootTruApi(iframe: HTMLIFrameElement, url: string, productId: string): 
     emit({ type: "connectionReset" });
   };
 
-  let loads = 0;
   window.addEventListener("message", (e: MessageEvent<TruApiHello>) => {
     if (e.source !== iframe.contentWindow || e.data?.channel !== TRUAPI_CHANNEL) return;
     const { doc } = e.data;
     const [port] = e.ports;
-    // Only the newest document is the product; the rest are gone.
-    ports.forEach((p) => p.close());
-    ports.clear();
-    ports.set(doc, port);
-    server.open(doc);
-    emit({ type: "productLoad", generation: ++loads });
+    open(doc, port);
     port.onmessage = (m: MessageEvent<Uint8Array>) => server.receive(doc, m.data);
+  });
+  iframe.src = url;
+}
+
+/**
+ * A TrUAPI web host, as `@parity/truapi-host` `createIframeHost` (dot.li)
+ * runs it: it never speaks first and injects nothing. Every `truapi-ready`
+ * from the frame gets `truapi-init` and a fresh MessagePort; the port a frame
+ * first arrives on becomes that document's link.
+ */
+function bootTruApiWeb(iframe: HTMLIFrameElement, url: string, productId: string): void {
+  const { server, open } = createTruApiHost(productId);
+  let offers = 0;
+  window.addEventListener("message", (e: MessageEvent<{ type?: unknown }>) => {
+    if (e.source !== iframe.contentWindow || e.data?.type !== "truapi-ready") return;
+    const doc = `web-${++offers}`;
+    const { port1, port2 } = new MessageChannel();
+    let live = false;
+    port1.onmessage = (m: MessageEvent<Uint8Array>) => {
+      if (!live) {
+        live = true;
+        open(doc, port1);
+      }
+      server.receive(doc, m.data);
+    };
+    (e.source as Window).postMessage({ type: "truapi-init" }, e.origin, [port2]);
   });
   iframe.src = url;
 }
@@ -823,8 +865,11 @@ function bootTruApi(iframe: HTMLIFrameElement, url: string, productId: string): 
 function boot(): void {
   const iframe = document.getElementById("product-frame") as HTMLIFrameElement;
   const url = new URL(cfg.initialPath, cfg.productUrl).href;
-  const productId = new URL(cfg.productUrl).host; // what the app reads from location.host
+  // The frame's host (what the app reads from location.host), except on a
+  // web host, which names the product itself (dot.li: terminal.paseo).
+  const productId = hostProductId(cfg.runtime, cfg.productUrl);
   if (cfg.runtime === "truapi") bootTruApi(iframe, url, productId);
+  else if (cfg.runtime === "truapi-web") bootTruApiWeb(iframe, url, productId);
   else bootCodec1(iframe, url, productId);
   window.__T3_HOST__ = createControl(iframe);
 }

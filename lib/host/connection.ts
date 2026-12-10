@@ -8,11 +8,11 @@
  * between them (see ./sdk.ts):
  *
  *   codec 1  `@novasamatech/host-api-wrapper` — the native container, still
- *            what every release build of the phone apps, Desktop and dot.li
- *            run.
+ *            what the release builds of the phone apps and Desktop run.
  *   TrUAPI   `@parity/product-sdk-host` over the TrUAPI Rust core — the
- *            nightly phone builds. The SDK encodes its own frames over the
- *            channel the host injects (see ./sdk.ts).
+ *            nightly phone builds and the dot.li web hosts. The SDK encodes
+ *            its own frames over the channel the host injects, or over the
+ *            port a web host hands the frame (see ./sdk.ts, ./detect.ts).
  *
  * Everything above this module asks for `getAccountsPort()` and gets the same
  * shape either way. Which client backs it is decided once per launch by
@@ -44,6 +44,16 @@ export interface HostProductAccount {
   derivationIndex: number
 }
 
+/** How a sign-in request ended. */
+export type HostLoginOutcome =
+  /** The host signed the person in just now. */
+  | "connected"
+  /** They were signed in already: nothing changed at the host. */
+  | "already-connected"
+  | "rejected"
+  | "unsupported"
+  | "failed"
+
 /** A legacy wallet account, where the host still offers them. */
 export interface HostLegacyAccount {
   publicKey: Uint8Array
@@ -57,8 +67,20 @@ export interface HostLegacyAccount {
  */
 export interface HostAccountsPort {
   readonly codec: 1 | 2
+  /**
+   * The product id the host runs this frame under, when the host can say
+   * (TrUAPI `system.getProductContext`); `null` when it cannot. A TrUAPI core
+   * derives the product's own accounts only under that id: anything else is
+   * another product's, or not an id at all (dot.li's `terminal.app.paseo.li`).
+   */
+  productId(): Promise<string | null>
   getProductAccount(identifier: string, derivationIndex: number): Promise<HostProductAccount | null>
   getProductAccountSigner(account: HostProductAccount): HostTxCreator
+  /**
+   * Ask the host to sign the person in (TrUAPI `account.requestLogin`: dot.li
+   * opens its pairing flow). `unsupported` where the host offers no such call.
+   */
+  requestLogin(): Promise<HostLoginOutcome>
   getLegacyAccounts(): Promise<HostLegacyAccount[]>
   getLegacyAccountSigner(account: HostLegacyAccount): HostTxCreator | null
   /** Fires with the host's connection state; returns an unsubscribe. */
@@ -73,8 +95,19 @@ async function createTruApiPort(): Promise<HostAccountsPort | null> {
   const accounts = await sdk.getAccountsProvider()
   if (!accounts) return null
 
+  let productIdPromise: Promise<string | null> | null = null
+
   return {
     codec: 2,
+    productId() {
+      // An answer is kept for the launch; a miss is not, so one slow answer
+      // does not send every later lookup to the frame's host.
+      productIdPromise ??= askProductId(sdk).then((id) => {
+        if (id === null) productIdPromise = null
+        return id
+      })
+      return productIdPromise
+    },
     async getProductAccount(identifier, derivationIndex) {
       return accounts.getProductAccount(identifier, derivationIndex).match(
         (account) => ({
@@ -94,6 +127,16 @@ async function createTruApiPort(): Promise<HostAccountsPort | null> {
         derivationIndex: account.derivationIndex,
         publicKey: account.publicKey,
       })
+    },
+    async requestLogin() {
+      return accounts.requestLogin("Connect your Polkadot account to use Terminal").match(
+        (answer): HostLoginOutcome =>
+          answer === "Rejected" ? "rejected" : answer === "AlreadyConnected" ? "already-connected" : "connected",
+        (error): HostLoginOutcome => {
+          console.warn("[Host] requestLogin failed:", JSON.stringify(error))
+          return "failed"
+        },
+      )
     },
     async getLegacyAccounts() {
       return accounts.getLegacyAccounts().match(
@@ -121,6 +164,44 @@ async function createTruApiPort(): Promise<HostAccountsPort | null> {
   }
 }
 
+const PRODUCT_CONTEXT_TIMEOUT_MS = 5000
+
+/**
+ * Ask a TrUAPI core which product id it runs this frame under (core ≥ truapi
+ * #504, 2026-08-26). `null` when it cannot say: older cores answer
+ * `Unsupported`, and the caller falls back to the frame's own host.
+ */
+async function askProductId(sdk: Awaited<ReturnType<typeof loadHostSdk>>): Promise<string | null> {
+  const abort = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  try {
+    const api = await sdk.getTruApi()
+    if (!api) return null
+    const answer = api.system.getProductContext({ signal: abort.signal }).match(
+      (context) => context.productId as string,
+      (error) => {
+        console.warn("[Host] product context unavailable:", JSON.stringify(error))
+        return null
+      },
+    )
+    const timeout = new Promise<null>((resolve) => {
+      timer = setTimeout(() => {
+        abort.abort()
+        console.warn(`[Host] product context: no answer in ${PRODUCT_CONTEXT_TIMEOUT_MS} ms`)
+        resolve(null)
+      }, PRODUCT_CONTEXT_TIMEOUT_MS)
+    })
+    const productId = await Promise.race([answer, timeout])
+    if (productId) console.log(`[Host] Product id: ${productId}`)
+    return productId || null
+  } catch (error) {
+    console.warn("[Host] product context failed:", error instanceof Error ? error.message : error)
+    return null
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 /** Build the codec-1 port over `@novasamatech/host-api-wrapper`. */
 async function createLegacyPort(): Promise<HostAccountsPort | null> {
   const { sandboxProvider, sandboxTransport, createAccountsProvider } = await import(
@@ -128,6 +209,15 @@ async function createLegacyPort(): Promise<HostAccountsPort | null> {
   )
   if (!sandboxProvider.isCorrectEnvironment()) {
     console.log("[Host] Not in correct environment")
+    return null
+  }
+  // The environment check only says "framed or a webview". Whether anyone
+  // speaks codec 1 on the other side is the handshake's answer: without it
+  // every request fails with "Polkadot host is not ready", which used to
+  // surface as an empty account list. Requests await the same latched
+  // handshake, so a working host waits no longer for this.
+  if (!(await sandboxTransport.isReady())) {
+    console.warn("[Host] codec-1 handshake got no answer — this host does not speak codec 1")
     return null
   }
   const provider = createAccountsProvider(sandboxTransport) as unknown as {
@@ -141,6 +231,12 @@ async function createLegacyPort(): Promise<HostAccountsPort | null> {
 
   return {
     codec: 1,
+    async productId() {
+      return null
+    },
+    async requestLogin() {
+      return "unsupported"
+    },
     async getProductAccount(identifier, derivationIndex) {
       if (typeof provider.getProductAccount !== "function") return null
       return provider.getProductAccount(identifier, derivationIndex).match(

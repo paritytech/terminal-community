@@ -165,7 +165,7 @@ test.describe("items mode checkout", () => {
       host.next("balanceSubscribe", undefined, { since, timeout: 1_500 }),
       frame.getByTestId("items-charge").click(),
     ]);
-    await expect(warning).toContainText("This Polkadot app build can't take coin payments");
+    await expect(warning).toContainText(/This Polkadot app build can't take coin payments|Coin payments don't work in the browser yet/);
     // Back on the grid with the basket intact.
     await expect(frame.getByRole("heading", { name: "All Items" })).toBeVisible();
     await expect(cartBadge(frame)).toHaveText("2");

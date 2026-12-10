@@ -145,7 +145,9 @@ test.describe("coins watcher — resume after a restart", () => {
   test.describe("seeded before boot", () => {
     // Sales a previous launch left behind, in host storage before the product
     // loads (hostOptions), so the very first launch is the one that resumes.
-    const merchant = merchantAddressFor("Bob");
+    // Filed under a placeholder; hostOptions files them under the account the
+    // host of this project hands the product (its id differs on a web host).
+    const merchant = "pending";
     const yesterday = new Date(Date.now() - 60_000).toISOString();
     const confirming = coinsSaleRow(merchant, { id: 1, amount: "4.00" });
     const finalized = coinsSaleRow(merchant, { id: 2, amount: "5.00", finalizedAt: yesterday });
@@ -154,17 +156,27 @@ test.describe("coins watcher — resume after a restart", () => {
       id: 4, amount: "1.00", requestedAmount: "8.00", requestedAmountPlanck: "8000000", finalizedAt: yesterday,
     });
     const confirming2 = coinsSaleRow(merchant, { id: 5, amount: "9.00" });
+    const filedUnder = (address: string) =>
+      [confirming, finalized, reverted, partial, confirming2].map((row) => ({
+        ...row,
+        merchantAddress: address,
+        merchantAddressNormalized: address,
+      }));
     test.use({
-      hostOptions: {
-        root: "Bob",
-        initialPath: "/history",
-        storage: { sales: [confirming, finalized, reverted, partial, confirming2] },
+      hostOptions: async ({ hostRuntime }, use) => {
+        await use({
+          root: "Bob",
+          initialPath: "/history",
+          storage: { sales: filedUnder(merchantAddressFor("Bob", 0, hostRuntime)) },
+        });
       },
     });
 
-    test("seeded confirming sales are resumed on boot; settled ones are not watched", async ({ host }) => {
+    test("seeded confirming sales are resumed on boot; settled ones are not watched", async ({ host, hostRuntime }) => {
       // The rows are filed under the account this host hands the product.
-      expect(merchant).toBe(encodeAddress(Buffer.from((await host.merchantPublicKey(0)).slice(2), "hex"), 42));
+      expect(merchantAddressFor("Bob", 0, hostRuntime)).toBe(
+        encodeAddress(Buffer.from((await host.merchantPublicKey(0)).slice(2), "hex"), 42),
+      );
       await bootHistory(host);
       // Every sale still confirming gets a watch, on its own stored id…
       for (const s of [confirming, confirming2]) {

@@ -6,7 +6,7 @@ import { createServer, type Server } from "node:http";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { build } from "esbuild";
-import { TRUAPI_CHANNEL, TRUAPI_RESET } from "./protocol";
+import { TRUAPI_CHANNEL, TRUAPI_RESET, hostProductId } from "./protocol";
 import type {
   AccountGetMode,
   BalanceMode,
@@ -57,7 +57,7 @@ async function serve(html: string): Promise<{ url: string; server: Server }> {
 export class T3Host {
   readonly events: HostEvent[] = [];
   private waiters = new Set<() => void>();
-  constructor(readonly page: Page) {}
+  constructor(readonly page: Page, readonly runtime: HostRuntime = "codec1") {}
 
   /** called from the exposeBinding */
   push(event: HostEvent) { this.events.push(event); this.waiters.forEach((w) => w()); }
@@ -103,7 +103,10 @@ export class T3Host {
   setTheme(t: ThemeInput) { return this.call("setTheme", t); }
   setAccountConnected(c: boolean) { return this.call("setAccountConnected", c); }
   setAccountGetMode(m: AccountGetMode) { return this.call("setAccountGetMode", m); }
-  merchantPublicKey(index = 0) { return this.call<[string, number], Hex>("getProductAccount", new URL(PRODUCT_URL).host, index); }
+  /** The product account the host hands this product: derived under the id the host runs it under. */
+  merchantPublicKey(index = 0) {
+    return this.call<[string, number], Hex>("getProductAccount", hostProductId(this.runtime, PRODUCT_URL), index);
+  }
   getStorage<T = unknown>(key: string) { return this.call<[string], T | undefined>("getStorage", key); }
   seedStorage(key: string, json: unknown) { return this.call("seedStorage", key, json); }
   setStorageMode(m: StorageMode) { return this.call("setStorageMode", m); }
@@ -264,7 +267,7 @@ export const test = base.extend<
   hostOptions: [{}, { option: true }],
 
   host: async ({ page, hostServer, hostOptions, hostRuntime }, use) => {
-    const host = new T3Host(page);
+    const host = new T3Host(page, hostRuntime);
     const config: HostConfig = {
       productUrl: PRODUCT_URL, initialPath: "/", root: "Bob", theme: "light",
       balance: "0", legacyAccounts: false, ...hostOptions, runtime: hostRuntime,

@@ -28,7 +28,7 @@ export interface HostIdentity {
   wire: "truapi" | "codec1" | "none"
   env: HostEnvironment
   /** TrUAPI only: which channel the core published, which dates the core. */
-  channel?: "transport" | "client" | "localhost" | null
+  channel?: ReturnType<typeof truApiChannel>
   platform?: string
   name?: string
   version?: string
@@ -97,8 +97,8 @@ async function identify(): Promise<HostIdentity> {
   }
   // Not asked on codec 1. The release phones' containers may predate
   // `host_info` (the last request in the 0.12 table), and how one that cannot
-  // decode a frame reacts is not known; Desktop and dot.li answer it
-  // `Unsupported` anyway. The user agent in the export header names the OS.
+  // decode a frame reacts is not known; Desktop answers it `Unsupported`
+  // anyway. The user agent in the export header names the OS.
   return { wire: "codec1", env, infoError: "not asked on codec 1" }
 }
 

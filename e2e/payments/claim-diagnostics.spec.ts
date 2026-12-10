@@ -28,11 +28,14 @@ test.describe("claim diagnostics", () => {
     const log = exportedLog(frame);
     // The host is asked once its transport is up, which can be after the
     // screen took its snapshot: Refresh until the answer is in.
+    // The test host's frame carries no webview mark, so: web-iframe.
+    const truapi = 'wire=truapi env=web-iframe platform=Web name="Terminal test host" version=0 truapi=0';
     const expected =
       hostRuntime === "truapi"
-        ? // The test host's frame carries no webview mark, so: web-iframe.
-          'wire=truapi env=web-iframe platform=Web name="Terminal test host" version=0 truapi=0 channel=transport'
-        : "wire=codec1 env=web-iframe info=not asked on codec 1";
+        ? `${truapi} channel=transport`
+        : hostRuntime === "truapi-web"
+          ? `${truapi} channel=iframe`
+          : "wire=codec1 env=web-iframe info=not asked on codec 1";
     await expect(async () => {
       await frame.getByRole("button", { name: "Refresh logs" }).click();
       await expect(log).toContainText(`host:     ${expected}`, { timeout: 1000 });

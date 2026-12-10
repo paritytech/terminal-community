@@ -2,10 +2,12 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   awaitHostRuntime,
   detectHostEnvironment,
+  IFRAME_PROBE_MS,
   isInHost,
   isTruApiRuntime,
   onTruApi,
   resetHostRuntime,
+  truApiChannel,
 } from "@/lib/host/detect";
 
 /**
@@ -103,16 +105,90 @@ describe("awaitHostRuntime", () => {
     expect(await decided).toBe("native");
   });
 
-  it("answers native at once inside an iframe, where no marker can arrive", async () => {
-    vi.useFakeTimers();
-    const frame: Win = { addEventListener: () => {}, removeEventListener: () => {} };
-    frame.top = {};
-    g.window = frame;
-    expect(isInHost()).toBe(true);
-    let decided: string | null = null;
-    void awaitHostRuntime().then((r) => (decided = r));
-    await vi.advanceTimersByTimeAsync(0);
-    expect(decided).toBe("native");
+  describe("inside an iframe, where no marker can arrive", () => {
+    /** A framed window whose parent records what it is sent. */
+    function framedWindow(opts: { ancestorOrigin?: string } = {}) {
+      const listeners = new Set<(e: unknown) => void>();
+      const posted: Array<{ data: unknown; origin: string }> = [];
+      const parent = { postMessage: (data: unknown, origin: string) => posted.push({ data, origin }) };
+      const frame: Win = {
+        parent,
+        top: parent,
+        location: { ancestorOrigins: opts.ancestorOrigin ? [opts.ancestorOrigin] : [] },
+        addEventListener: (name: string, fn: (e: unknown) => void) => {
+          if (name === "message") listeners.add(fn);
+        },
+        removeEventListener: (name: string, fn: (e: unknown) => void) => {
+          if (name === "message") listeners.delete(fn);
+        },
+      };
+      const deliver = (event: { source: unknown; origin: string; data: unknown; ports?: unknown[] }) =>
+        [...listeners].forEach((fn) => fn({ ports: [], ...event }));
+      return { frame, parent, posted, deliver, listeners };
+    }
+
+    it("asks the parent whether it speaks TrUAPI, and takes the port a web host hands back", async () => {
+      vi.useFakeTimers();
+      const { frame, parent, posted, deliver, listeners } = framedWindow({ ancestorOrigin: "https://terminal.paseo.li" });
+      g.window = frame;
+      expect(isInHost()).toBe(true);
+      const decided = awaitHostRuntime();
+      // `truapi-ready`, addressed to the framing origin.
+      expect(posted[0]).toEqual({ data: { type: "truapi-ready" }, origin: "https://terminal.paseo.li" });
+
+      const port = { postMessage() {} };
+      deliver({ source: parent, origin: "https://terminal.paseo.li", data: { type: "truapi-init" }, ports: [port] });
+      expect(await decided).toBe("truapi");
+      // Left where the SDK's iframe provider adopts it, so it asks no second time.
+      expect(frame.__HOST_API_PORT__).toBe(port);
+      expect(truApiChannel()).toBe("iframe");
+      expect(listeners.size).toBe(0);
+      // No more asking once answered.
+      const asked = posted.length;
+      await vi.advanceTimersByTimeAsync(500);
+      expect(posted.length).toBe(asked);
+    });
+
+    it("ignores answers from anyone but the framing host", async () => {
+      vi.useFakeTimers();
+      const { frame, parent, deliver } = framedWindow({ ancestorOrigin: "https://terminal.paseo.li" });
+      g.window = frame;
+      let decided: string | null = null;
+      void awaitHostRuntime().then((r) => (decided = r));
+      // Another window, the wrong origin, no port, another message.
+      deliver({ source: {}, origin: "https://terminal.paseo.li", data: { type: "truapi-init" }, ports: [{}] });
+      deliver({ source: parent, origin: "https://evil.example", data: { type: "truapi-init" }, ports: [{}] });
+      deliver({ source: parent, origin: "https://terminal.paseo.li", data: { type: "truapi-init" }, ports: [] });
+      deliver({ source: parent, origin: "https://terminal.paseo.li", data: new Uint8Array([1]), ports: [] });
+      await vi.advanceTimersByTimeAsync(IFRAME_PROBE_MS - 1);
+      expect(decided).toBeNull();
+      expect(frame.__HOST_API_PORT__).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(decided).toBe("native");
+    });
+
+    it("settles on codec 1 when the framing host never answers (a codec-1 container ignores the question)", async () => {
+      vi.useFakeTimers();
+      const { frame, posted, listeners } = framedWindow();
+      g.window = frame;
+      let decided: string | null = null;
+      void awaitHostRuntime().then((r) => (decided = r));
+      await vi.advanceTimersByTimeAsync(IFRAME_PROBE_MS);
+      expect(decided).toBe("native");
+      // Without a known ancestor origin it addresses any; it kept asking until the deadline.
+      expect(posted[0].origin).toBe("*");
+      expect(posted.length).toBeGreaterThan(10);
+      expect(listeners.size).toBe(0);
+      expect(truApiChannel()).toBeNull();
+    });
+
+    it("answers native at once when the parent cannot be messaged", async () => {
+      const frame: Win = { addEventListener: () => {}, removeEventListener: () => {} };
+      frame.top = {};
+      g.window = frame;
+      expect(isInHost()).toBe(true);
+      expect(await awaitHostRuntime()).toBe("native");
+    });
   });
 
   it("is never TrUAPI outside a host", async () => {

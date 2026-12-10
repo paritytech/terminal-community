@@ -61,6 +61,8 @@ import {
 import { isHostPrinterAvailable, printHostDocument } from "@/lib/host/printing";
 import { publishNfcPaymentDeeplink, stopNfcEmitting } from "@/lib/host/nfc";
 import { watchTopUpFinality } from "@/lib/payments/coinage/topup-watcher";
+import { WEB_HOST_NO_PAYMENTS } from "@/lib/payments/coinage/topup-error";
+import { onTruApiWebHost } from "@/lib/host/detect";
 import {
   coinsSaleRecord,
   dropPendingClaim,
@@ -207,9 +209,12 @@ function TerminalPageInner() {
   // gets its own words: the host answered, it just has no payments on this
   // runtime (a Polkadot app whose TrUAPI core predates the payment bridge,
   // before the 2026-10-20 nightlies), so a WiFi hint would send them chasing
-  // a problem that is not there.
+  // a problem that is not there. A browser host (dot.li) answers the same,
+  // for good: its core cannot serve payments yet, so it gets its own words.
   const unreachableCopy = (reason: UnreachableReason | null, whenCharging: boolean): string =>
-    reason === "unsupported"
+    reason === "unsupported" && onTruApiWebHost()
+      ? WEB_HOST_NO_PAYMENTS
+      : reason === "unsupported"
       ? "This Polkadot app build can't take coin payments on the TrUAPI runtime. Update the app, or turn off “TrUAPI runtime (products)” in the Debug menu and restart it."
       : whenCharging
         ? "No connection — can't reach the network to receive the payment. Check WiFi and try again."

@@ -1,5 +1,6 @@
 import type { FrameLocator } from "@playwright/test";
 import { test, expect } from "../host/fixture";
+import { WEB_HOST_NO_PAYMENTS, speaksTruApi } from "../host/protocol";
 import { bootTerminal, chargeAndPay, enterAmount, storedSales, topUpIdHex, waitForSale } from "../host/flows";
 
 /**
@@ -11,7 +12,7 @@ import { bootTerminal, chargeAndPay, enterAmount, storedSales, topUpIdHex, waitF
  *   HostFailure  — the host's answer was lost; it may well have taken the
  *                  registration, so it is not a refusal
  */
-test.skip(({ hostRuntime }) => hostRuntime !== "truapi", "TrUAPI CallErrors");
+test.skip(({ hostRuntime }) => !speaksTruApi(hostRuntime), "TrUAPI CallErrors");
 
 const UNSUPPORTED_CLAIM = "This Polkadot app build can't take coin payments. Update the app.";
 const UNSUPPORTED_WARNING =
@@ -28,14 +29,16 @@ async function expectClaimError(frame: FrameLocator, copy: string) {
 }
 
 test.describe("coins claim — TrUAPI call errors", () => {
-  test("Unsupported: the merchant is told to update, and no further QR goes out this launch", async ({ host }) => {
+  test("Unsupported: the merchant is told to update, and no further QR goes out this launch", async ({ host, hostRuntime }) => {
+    // A browser host has no payments at all: no update would help there.
+    const web = hostRuntime === "truapi-web";
     // A core that cannot decode the V2 top-up answers every one the same way.
     await host.queueTopUpAnswer({ callError: "Unsupported" }, 10);
     const frame = await bootTerminal(host);
     const { req, topUp } = await chargeAndPay(host, frame, "12.50");
     expect(topUp).toMatchObject({ answer: "Unsupported", idHex: topUpIdHex(req.id, 1) });
 
-    await expectClaimError(frame, UNSUPPORTED_CLAIM);
+    await expectClaimError(frame, web ? WEB_HOST_NO_PAYMENTS : UNSUPPORTED_CLAIM);
     // Nothing was registered, so there is nothing to follow and nothing sold.
     expect(host.all("topUpStatusSubscribe")).toHaveLength(0);
     expect((await storedSales(host)).find((s) => s.saleId === req.id)).toBeUndefined();
@@ -48,7 +51,7 @@ test.describe("coins claim — TrUAPI call errors", () => {
     const since = host.mark();
     await enterAmount(frame, "2.00");
     await frame.locator('[data-testid="btn-charge"]').click();
-    await expect(warning(frame)).toHaveText(UNSUPPORTED_WARNING, { timeout: 5_000 });
+    await expect(warning(frame)).toHaveText(web ? WEB_HOST_NO_PAYMENTS : UNSUPPORTED_WARNING, { timeout: 5_000 });
     await expect(frame.locator('[data-testid="btn-charge"]')).toBeVisible();
     await expect(frame.locator('[data-testid="qr-code"]')).toHaveCount(0);
     expect(host.events.slice(since).some((e) => e.type === "statementSubscribe" || e.type === "topUp")).toBe(false);

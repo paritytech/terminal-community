@@ -1,27 +1,39 @@
 /**
  * Host connection status — what the auto-connect flow found out, so screens
- * can say *why* the terminal has no merchant account instead of showing
- * "Connecting to host…" forever.
+ * can say *why* the terminal is not connected to a Polkadot account instead
+ * of showing "Connecting…" forever.
  *
  * Pure data + copy; no React, no SDK imports. Written by `HostAutoConnect`
  * (lib/web3/components/providers/web3-provider.tsx), read through the web3
  * store (`useWeb3Store().hostConnection`) and rendered by
  * components/host-connection-status.tsx.
+ *
+ * The copy talks to the person in front of the screen: their Polkadot
+ * account and the Polkadot app, never "host" or "merchant account".
  */
 
 export type HostConnectionFailure =
   /** Not inside a Polkadot host container (plain browser tab). */
   | "not-in-host"
-  /** Inside a host, but the SDK transport refused the environment. */
+  /**
+   * Inside a frame or webview, but nothing on the other side answered: the
+   * SDK refused the environment, or the codec-1 handshake went unanswered.
+   */
   | "environment"
-  /** Host answered but returned no product or legacy account. */
+  /** The host answered but gave no account: the person is not signed in. */
   | "no-accounts"
   /** Anything thrown along the way; `detail` carries the message. */
   | "error"
 
 export type HostConnectionState =
   | { status: "idle" | "connecting" | "connected" }
-  | { status: "failed"; reason: HostConnectionFailure; detail?: string }
+  | {
+      status: "failed"
+      reason: HostConnectionFailure
+      detail?: string
+      /** The host can open its own sign-in (TrUAPI `requestLogin`). */
+      canSignIn?: boolean
+    }
 
 export interface HostConnectionFailureCopy {
   title: string
@@ -33,27 +45,30 @@ export interface HostConnectionFailureCopy {
 export function describeHostConnectionFailure(
   reason: HostConnectionFailure,
   detail?: string,
+  options: { canSignIn?: boolean } = {},
 ): HostConnectionFailureCopy {
   switch (reason) {
     case "not-in-host":
       return {
-        title: "Not inside the Polkadot app",
-        body: "Open the terminal from the Polkadot app to connect a merchant account.",
+        title: "Open Terminal in the Polkadot app",
+        body: "Terminal works with your Polkadot account, so it only runs inside the Polkadot app. Open it from there to connect.",
       }
     case "environment":
       return {
-        title: "Host bridge not available",
-        body: "The app did not expose its product bridge. Restart the Polkadot app and open the terminal again.",
+        title: "Couldn't reach the Polkadot app",
+        body: "Terminal couldn't talk to the Polkadot app to connect your account. Tap Retry, or reopen the app and open Terminal again.",
       }
     case "no-accounts":
       return {
-        title: "No merchant account",
-        body: "The host returned no account for this terminal. Finish setting up your identity in the Polkadot app, then retry.",
+        title: "Connect your Polkadot account",
+        body: options.canSignIn
+          ? "Please connect your Polkadot account to use Terminal."
+          : "Please connect your Polkadot account to use Terminal. Sign in with the Polkadot app, then tap Retry.",
       }
     case "error":
       return {
-        title: "Could not connect to host",
-        body: detail?.trim() || "Unexpected error while connecting to the host.",
+        title: "Couldn't connect your Polkadot account",
+        body: detail?.trim() || "Unexpected error while connecting your Polkadot account.",
       }
   }
 }
