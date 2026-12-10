@@ -253,6 +253,14 @@ async function resumeClaim(claim: PendingClaim, deps: ResumeDeps): Promise<boole
       if (!unresolved) {
         console.log(`[PendingClaims] ${paymentId}: nothing was credited — forgetting the claim`);
         await dropPendingClaim(paymentId);
+      } else if (!deps.signal?.aborted) {
+        // Kept for the next launch. Say why, with the ids, so a claim that
+        // never settles shows up in the log rather than only as a missing sale.
+        const why = abort.signal.aborted ? "still unsettled when the follow timed out" : "the host could not report on it";
+        console.warn(`[PendingClaims] ${paymentId}: ${why} — will try again next launch`, {
+          topUpIds: claim.topUpIds,
+          createdAt: claim.createdAt,
+        });
       }
       return false;
     }

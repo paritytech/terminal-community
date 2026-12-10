@@ -175,11 +175,17 @@ export interface ChequeEntry {
   live: Set<number>;
   /** Its most recent registration the host accepted: the one to follow on SourceBusy. */
   lastAccepted: number | null;
+  /** The registration its running claim follows, once the host accepted one; null while it registers. */
+  following: number | null;
   /** When its running claim started. */
   startedAt: number | null;
   stage: ClaimStage | null;
   /** Its last claim ended with the host's word that nothing was credited. */
   creditedNothing: boolean;
+  /** When the host last reported on its running claim (any status). */
+  lastHeardAt: number | null;
+  /** How often its running claim's status subscription dropped and was opened again. */
+  resubscribes: number;
   /** How many claims of it have started. */
   runs: number;
   /** How many of those a re-post started. */
@@ -240,6 +246,9 @@ export class ChequeBook {
       creditedNothing: false,
       live: new Set(),
       lastAccepted: null,
+      following: null,
+      lastHeardAt: null,
+      resubscribes: 0,
       runs: 0,
       repostRuns: 0,
     });
@@ -309,8 +318,21 @@ export class ChequeBook {
     entry.lastAttempt = attempt;
     entry.startedAt = this.now();
     entry.stage = "registering";
+    entry.following = null;
+    entry.lastHeardAt = null;
+    entry.resubscribes = 0;
     entry.runs += 1;
     return previous;
+  }
+
+  /** The host reported on `entry`'s running claim. For diagnostics: how long it has been quiet. */
+  heard(entry: ChequeEntry): void {
+    entry.lastHeardAt = this.now();
+  }
+
+  /** `entry`'s status subscription dropped and was opened again. */
+  resubscribed(entry: ChequeEntry): void {
+    entry.resubscribes += 1;
   }
 
   /**
@@ -327,6 +349,15 @@ export class ChequeBook {
   accepted(entry: ChequeEntry, attempt: number): void {
     entry.live.add(attempt);
     entry.lastAccepted = attempt;
+    if (entry.state === "running") entry.following = attempt;
+  }
+
+  /**
+   * The registration to look up at the host for `entry`'s running claim: the
+   * one it follows, or, while it still registers, the one being made.
+   */
+  claimRegistration(entry: ChequeEntry): number {
+    return entry.following ?? entry.lastAttempt ?? 0;
   }
 
   /**
@@ -394,7 +425,75 @@ export class ChequeBook {
     return running.every((e) => this.isStalled(e, now));
   }
 
+  /**
+   * What the host may still be doing for this sale, should it end now:
+   * `running` — a claim is under way; `may-credit` — none runs, but a failed
+   * one was never given a last word and may still credit; `none` — no
+   * registration of this sale is live at the host (refused, never sent, or
+   * settled with nothing credited).
+   */
+  atHost(): "running" | "may-credit" | "none" {
+    if (this.running().length > 0) return "running";
+    return this.entries.some((e) => this.mayBeLive(e)) ? "may-credit" : "none";
+  }
+
   get size(): number {
     return this.entries.length;
+  }
+}
+
+/** A change in whether the sale's claim is stalled, worth one log line. */
+export type StallChange =
+  | {
+      kind: "stalled";
+      entry: ChequeEntry;
+      /** How long it has waited for coins. */
+      waitedMs: number;
+      /** How long since the host last reported on it. */
+      quietMs: number;
+    }
+  | { kind: "recovered"; entry: ChequeEntry; stalledForMs: number };
+
+/**
+ * Turns `ChequeBook.stalled()`, which the screen asks on every repaint, into
+ * one event when a stall starts and one when the claim moves on — so the log
+ * says when the claim stopped and for how long, without a line per repaint.
+ */
+export class StallWatch {
+  private episode: { since: number } | null = null;
+  private readonly now: () => number;
+
+  constructor(opts: { now?: () => number } = {}) {
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  /** Look at the book: a stall that just began, a claim that just moved on, or null. */
+  observe(book: ChequeBook): StallChange | null {
+    const leader = book.leader();
+    if (!leader) return null; // The claim ended: its own outcome closes the episode, see end().
+    const now = this.now();
+    if (book.stalled()) {
+      if (this.episode) return null;
+      this.episode = { since: now };
+      const startedAt = leader.startedAt ?? now;
+      return {
+        kind: "stalled",
+        entry: leader,
+        waitedMs: now - startedAt,
+        quietMs: now - Math.max(leader.lastHeardAt ?? startedAt, startedAt),
+      };
+    }
+    if (!this.episode) return null;
+    const stalledForMs = now - this.episode.since;
+    this.episode = null;
+    return { kind: "recovered", entry: leader, stalledForMs };
+  }
+
+  /** Close the open stall, if any: how long it lasted, else null. */
+  end(): number | null {
+    if (!this.episode) return null;
+    const stalledForMs = this.now() - this.episode.since;
+    this.episode = null;
+    return stalledForMs;
   }
 }

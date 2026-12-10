@@ -85,6 +85,21 @@ function hasTruApiMarker(win: HostGlobals): boolean {
   )
 }
 
+/**
+ * Which channel a TrUAPI core published, which dates the core (see
+ * lib/host/sdk.ts): `transport` from trinity #2193 on (core 0.32), `client`
+ * from #872 to #2193, `localhost` when only the bootstrap marker is left.
+ * `null` off TrUAPI. For diagnostics only — nothing picks a client by it.
+ */
+export function truApiChannel(): "transport" | "client" | "localhost" | null {
+  const win = hostGlobals()
+  if (!win) return null
+  if (win.__HOST_API_TRANSPORT__ != null) return "transport"
+  if (win.__HOST_API_CLIENT__ != null) return "client"
+  if (win.__truapi_localhost != null) return "localhost"
+  return null
+}
+
 export type HostRuntime = "truapi" | "native"
 
 let runtimePromise: Promise<HostRuntime> | null = null

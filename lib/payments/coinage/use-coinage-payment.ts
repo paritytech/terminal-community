@@ -30,7 +30,7 @@ import {
   type HostStatementsPage,
 } from "@/lib/host/payments";
 
-import { detectHostEnvironment } from "@/lib/host";
+import { detectHostEnvironment, onTruApi } from "@/lib/host";
 import { recordCoinagePaymentPhase } from "@/lib/telemetry";
 import { amountToPlanck, formatAmountFromPlanck } from "@/lib/utils/format";
 import { PUSD_DECIMALS } from "@/lib/utils/asset-ids";
@@ -50,12 +50,14 @@ import { TopUpRefusal } from "./claim";
 import { handOffClaim } from "./claim-handoff";
 import {
   ChequeBook,
+  StallWatch,
   creditedNothing,
   matchStatement,
   MAX_CHEQUES_PER_SALE,
   type ChequeEntry,
   type ClaimStage,
   type SkipReason,
+  type StallChange,
 } from "./cheque-intake";
 import { StorageError } from "@/lib/storage/host-storage";
 
@@ -255,6 +257,13 @@ export function useCoinagePayment(
     // Every cheque that matched this sale, and which to claim next (see
     // ./cheque-intake.ts for why there can be more than one).
     const book = new ChequeBook();
+    // Turns the stall the screen shows into one log line when it starts and
+    // one when it ends, so a report says where the claim stopped.
+    const stallWatch = new StallWatch();
+    let reportStall: (change: StallChange) => void = () => {};
+    // Which wire carries the claim, once known: half of what tells one
+    // host's stall from another's.
+    let wire = "unknown";
     // The running claims, by cheque. Aborting one only stops following it.
     const aborts = new Map<string, AbortController>();
     // Registrations made for this sale, across cheques and retries — each gets
@@ -293,6 +302,8 @@ export function useCoinagePayment(
         setClaimAttempt(leader.lastAttempt ?? 0);
         setClaimRetries(Math.max(0, leader.runs - 1));
         setClaimStalled(book.stalled());
+        const change = stallWatch.observe(book);
+        if (change) reportStall(change);
         setError(null);
         setErrorKind(null);
         return;
@@ -340,6 +351,8 @@ export function useCoinagePayment(
           }),
         );
         if (cancelled) return;
+        wire = env === "standalone" ? "none" : (await onTruApi()) ? "truapi" : "codec1";
+        if (cancelled) return;
 
         setPaymentId(id);
         setQrValue(
@@ -355,7 +368,40 @@ export function useCoinagePayment(
         });
         const statementWaitStartedAt = performance.now();
 
-        log(`armed: id=${id} amount=${expectedAmount} topic=0x${toHex(topic)} host=${env}`);
+        log(`armed: id=${id} amount=${expectedAmount} topic=0x${toHex(topic)} host=${env} wire=${wire}`);
+
+        const followedTopUpId = (entry: ChequeEntry) => topUpIdToHex(deriveTopUpId(id, book.claimRegistration(entry)));
+        reportStall = (change) => {
+          const topUpId = followedTopUpId(change.entry);
+          if (change.kind === "stalled") {
+            log(
+              `  claim stalled: waiting for coins ${Math.round(change.waitedMs / 1000)}s, ` +
+                `host quiet ${Math.round(change.quietMs / 1000)}s, topUpId=${topUpId}`,
+            );
+            captureWarning("coins claim stalled waiting for coins", {
+              paymentId: id,
+              topUpId,
+              attempt: change.entry.lastAttempt,
+              followed: change.entry.following,
+              runs: change.entry.runs,
+              waitedMs: change.waitedMs,
+              quietMs: change.quietMs,
+              resubscribes: change.entry.resubscribes,
+              cheques: book.size,
+              registrations,
+              wire,
+              hostEnv: env,
+            });
+          } else {
+            log(`  claim moved on after a ${Math.round(change.stalledForMs / 1000)}s stall (${change.entry.stage}), topUpId=${topUpId}`);
+            captureWarning("coins claim moved on after a stall", {
+              paymentId: id,
+              topUpId,
+              stage: change.entry.stage,
+              stalledForMs: change.stalledForMs,
+            });
+          }
+        };
         if (env === "standalone") {
           // The host statement store + paymentTopUp(Coins) are host bridge calls.
           // A standalone browser/PWA (no Polkadot App container) can't reach
@@ -430,6 +476,7 @@ export function useCoinagePayment(
               previousAttempt: previous,
               signal: abort.signal,
               onStatus: (status: TopUpStatusEvent) => {
+                book.heard(entry);
                 log(`  status: ${status.type}${status.type === "claimed" ? ` (finalized=${status.finalized})` : ""}`);
                 if (status.type === "detecting" || status.type === "claiming") {
                   book.setStage(entry, status.type);
@@ -442,6 +489,7 @@ export function useCoinagePayment(
                 book.accepted(entry, n);
               },
               onResubscribe: (n, err) => {
+                book.resubscribed(entry);
                 log(`  status subscription dropped (${describeError(err)}) — re-subscribing (${n})`);
                 captureWarning("topUp status subscription dropped — re-subscribing", { paymentId: id, resubscribe: n });
               },
@@ -449,6 +497,7 @@ export function useCoinagePayment(
             if (cancelled || settled) return;
             settled = true;
             if (pumpTimer) clearTimeout(pumpTimer);
+            const stalledForMs = stallWatch.end();
             // Stop following the other cheques' claims. The host goes on with
             // them, and one may still credit: say so, with their ids, since
             // recording the sale drops the pending claim that lists them.
@@ -487,6 +536,9 @@ export function useCoinagePayment(
             } else {
               log(`  claim ok — paid (${finalized ? "finalized" : "in block, finality pending"})`);
             }
+            if (stalledForMs != null) {
+              log(`  (it had stalled ${Math.round(stalledForMs / 1000)}s before it landed)`);
+            }
             setClaimStage(null);
             setClaimStalled(false);
             setStatus("paid");
@@ -514,9 +566,19 @@ export function useCoinagePayment(
             };
             recordCoinagePaymentPhase({ phase: "host_topup", startedAt: hostTopUpStartedAt, ...failure });
             recordCoinagePaymentPhase({ phase: "total", startedAt: flowStartedAt, ...failure });
-            log(`  claim FAILED (${kind}): ${detail}`);
+            const stalledForMs = stallWatch.end();
+            log(
+              `  claim FAILED (${kind}): ${detail}` +
+                (stalledForMs != null ? ` — after a ${Math.round(stalledForMs / 1000)}s stall` : ""),
+            );
             console.error("[coinage] raw topUp error:", err);
-            captureWarning(`topUp failed: ${kind}`, { paymentId: id, registrations, detail });
+            captureWarning(`topUp failed: ${kind}`, {
+              paymentId: id,
+              registrations,
+              detail,
+              wire,
+              ...(stalledForMs != null ? { stalledForMs } : {}),
+            });
             // A pending claim the storage refused was never sent to the host:
             // nothing of it can be live. Hold the sale until the merchant's
             // Retry, rather than run every other cheque into the same refusal.
@@ -710,7 +772,44 @@ export function useCoinagePayment(
         // Ended (Cancel, or the screen left) with a claim the host may still
         // credit: follow it in the background once its pending claim is written.
         const handoffId = paymentIdForHandoff;
-        log(`sale ended before its claim settled — following it in the background`);
+        const atHost = book.atHost();
+        const leader = book.leader();
+        const stalledForMs = stallWatch.end();
+        if (atHost === "running" && leader) {
+          const topUpId = topUpIdToHex(deriveTopUpId(handoffId, book.claimRegistration(leader)));
+          const quietMs = Date.now() - Math.max(leader.lastHeardAt ?? 0, leader.startedAt ?? 0);
+          log(
+            `sale ended with its claim still running at the host (stage=${leader.stage}, ` +
+              `stalled=${stalledForMs != null}, topUpId=${topUpId}) — following it in the background`,
+          );
+          captureWarning("sale ended with a claim running at the host", {
+            paymentId: handoffId,
+            topUpId,
+            stage: leader.stage,
+            attempt: leader.lastAttempt,
+            followed: leader.following,
+            quietMs,
+            resubscribes: leader.resubscribes,
+            registrations,
+            wire,
+            ...(stalledForMs != null ? { stalledForMs } : {}),
+          });
+        } else if (atHost === "may-credit") {
+          log(
+            `sale ended after a failed claim the host may still credit (${lastFailure ?? "unknown"}) — following it in the background`,
+          );
+          captureWarning("sale ended with a failed claim that may still credit", {
+            paymentId: handoffId,
+            lastFailure,
+            registrations,
+            wire,
+          });
+        } else {
+          log(
+            `sale ended; none of its registrations is live at the host (${lastFailure ?? "unknown"}) — ` +
+              `clearing its pending claim in the background`,
+          );
+        }
         void persisting.then(() => handOffClaim(handoffId));
       }
       for (const abort of aborts.values()) abort.abort();

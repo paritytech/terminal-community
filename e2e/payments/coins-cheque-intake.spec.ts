@@ -56,6 +56,7 @@ test.describe("coins cheque intake — a cheque that is not the customer's", () 
 
     test("a claim stuck waiting for its coins holds the sale — no second claim — until the merchant cancels; if it lands later, it is recorded", async ({ host }) => {
       test.setTimeout(180_000);
+      const lines = coinageLog(host);
       const frame = await bootTerminal(host);
       const req = await charge(host, frame, "9.00");
 
@@ -84,6 +85,11 @@ test.describe("coins cheque intake — a cheque that is not the customer's", () 
       await frame.locator('[data-testid="btn-cancel-modal-confirm"]').click();
       await expect(frame.locator('[data-testid="terminal-header"]')).toBeVisible();
       expect(host.events.slice(since).filter((e) => e.type === "topUp")).toHaveLength(0);
+      // The log has the stall once, and says the claim was left running at the
+      // host. (Nothing repaints after the stall here; claim-diagnostics.spec.ts
+      // checks a repaint during a stall adds no second line.)
+      expect(lines.lines.filter((l) => l.includes("claim stalled: waiting for coins"))).toHaveLength(1);
+      await lines.waitFor(/sale ended with its claim still running at the host \(stage=detecting, stalled=true/);
 
       // The first cheque was the customer's after all, just slow. The claim is
       // followed in the background, and the sale is recorded in this session.

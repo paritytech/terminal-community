@@ -12,6 +12,7 @@ import {
   creditedNothing,
   matchStatement,
   safeForLog,
+  StallWatch,
   type ChequeEntry,
   type ChequePayload,
 } from "@/lib/payments/coinage/cheque-intake";
@@ -386,5 +387,149 @@ describe("ChequeBook", () => {
     b.setStage(one, "claiming");
     advance(10 * 60_000);
     expect(b.stalled()).toBe(false);
+  });
+
+  describe("diagnostics", () => {
+    function watched() {
+      let now = 0;
+      const b = new ChequeBook({ stallMs: 40_000, now: () => now });
+      const w = new StallWatch({ now: () => now });
+      return { b, w, advance: (ms: number) => void (now += ms) };
+    }
+    function detecting(b: ChequeBook, attempt: number) {
+      const entry = b.next().entry!;
+      b.start(entry, attempt);
+      b.accepted(entry, attempt);
+      b.setStage(entry, "detecting");
+      b.heard(entry);
+      return entry;
+    }
+
+    it("reports a stall once, however often the screen asks", () => {
+      const { b, w, advance } = watched();
+      b.offer(...keyed(1));
+      const e = detecting(b, 1);
+      advance(10_000);
+      b.heard(e); // a repeated Detecting: the host is alive, the clock runs on
+      expect(w.observe(b)).toBeNull();
+      advance(30_000);
+      expect(w.observe(b)).toEqual({ kind: "stalled", entry: e, waitedMs: 40_000, quietMs: 30_000 });
+      // Every later repaint, and a second cheque arriving, say nothing more.
+      expect(w.observe(b)).toBeNull();
+      b.offer(...keyed(2));
+      advance(5_000);
+      expect(w.observe(b)).toBeNull();
+    });
+
+    it("reports when a stalled claim moves on, and how long it stood", () => {
+      const { b, w, advance } = watched();
+      b.offer(...keyed(1));
+      const e = detecting(b, 1);
+      advance(40_000);
+      expect(w.observe(b)?.kind).toBe("stalled");
+      advance(12_000);
+      b.setStage(e, "claiming");
+      expect(w.observe(b)).toEqual({ kind: "recovered", entry: e, stalledForMs: 12_000 });
+      expect(w.observe(b)).toBeNull();
+      expect(w.end()).toBeNull();
+    });
+
+    it("starts a new episode when the claim goes back to waiting and stalls again", () => {
+      const { b, w, advance } = watched();
+      b.offer(...keyed(1));
+      const e = detecting(b, 1);
+      advance(40_000);
+      expect(w.observe(b)?.kind).toBe("stalled");
+      b.setStage(e, "claiming");
+      expect(w.observe(b)?.kind).toBe("recovered");
+      b.setStage(e, "detecting");
+      advance(39_999);
+      expect(w.observe(b)).toBeNull();
+      advance(1);
+      expect(w.observe(b)?.kind).toBe("stalled");
+    });
+
+    it("leaves a stall open when the claim ends, for its outcome to close", () => {
+      const { b, w, advance } = watched();
+      b.offer(...keyed(1));
+      const e = detecting(b, 1);
+      advance(40_000);
+      expect(w.observe(b)?.kind).toBe("stalled");
+      advance(20_000);
+      b.fail(e, { attempt: 1, followed: 1, settled: true, refusedByHost: false });
+      // No leader: not a recovery.
+      expect(w.observe(b)).toBeNull();
+      expect(w.end()).toBe(20_000);
+      expect(w.end()).toBeNull();
+    });
+
+    it("counts quiet time from the start of the wait when the host has not spoken since", () => {
+      const { b, w, advance } = watched();
+      b.offer(...keyed(1));
+      const e = b.next().entry!;
+      b.start(e, 1);
+      b.heard(e); // registering
+      advance(5_000);
+      b.setStage(e, "detecting"); // no status heard with it, say a status the hook does not report
+      advance(40_000);
+      expect(w.observe(b)).toMatchObject({ kind: "stalled", waitedMs: 40_000, quietMs: 40_000 });
+    });
+
+    it("counts status subscription drops per claim, starting over with each run", () => {
+      const { b } = watched();
+      b.offer(...keyed(1));
+      const e = detecting(b, 1);
+      b.resubscribed(e);
+      b.resubscribed(e);
+      expect(e.resubscribes).toBe(2);
+      b.fail(e, { attempt: 1, followed: 1, settled: false, refusedByHost: false });
+      b.retryFailed();
+      b.start(b.next().entry!, 2);
+      expect(e.resubscribes).toBe(0);
+      expect(e.lastHeardAt).toBeNull();
+    });
+
+    it("says what the host may still be doing should the sale end now", () => {
+      const { b } = watched();
+      expect(b.atHost()).toBe("none");
+      b.offer(...keyed(1));
+      const e = detecting(b, 1);
+      expect(b.atHost()).toBe("running");
+      mayStillCredit(b, e);
+      expect(b.atHost()).toBe("may-credit");
+      b.retryFailed();
+      const again = b.next().entry!;
+      b.start(again, 2);
+      b.accepted(again, 2);
+      b.fail(again, { attempt: 2, followed: 2, settled: true, refusedByHost: false });
+      // Registration 1 never had its last word.
+      expect(b.atHost()).toBe("may-credit");
+    });
+
+    it("names the registration the running claim follows, or the one it is making", () => {
+      const { b } = watched();
+      b.offer(...keyed(1));
+      const e = detecting(b, 1);
+      expect(b.claimRegistration(e)).toBe(1);
+      mayStillCredit(b, e);
+      b.retryFailed();
+      // Retry registers 2; until the host answers, that is the one in question,
+      // not the earlier registration it may fall back to on SourceBusy.
+      b.start(b.next().entry!, 2);
+      expect(e.lastAccepted).toBe(1);
+      expect(b.claimRegistration(e)).toBe(2);
+      expect(e.following).toBeNull();
+      // SourceBusy: the host is still on registration 1, and the claim follows it.
+      b.accepted(e, 1);
+      expect(b.claimRegistration(e)).toBe(1);
+    });
+
+    it("says nothing is pending once the host's last word on every registration is: nothing credited", () => {
+      const { b } = watched();
+      b.offer(...keyed(1));
+      const e = detecting(b, 1);
+      nothingCredited(b, e);
+      expect(b.atHost()).toBe("none");
+    });
   });
 });

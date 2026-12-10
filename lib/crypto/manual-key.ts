@@ -15,7 +15,9 @@
 
 import { sha256 } from "@noble/hashes/sha2.js"
 
-const PASSPHRASE_KEY = "t3rminal:manual-encryption-passphrase"
+import { registerSecret } from "@/lib/telemetry/scrub"
+
+import { MANUAL_PASSPHRASE_STORAGE_KEY as PASSPHRASE_KEY } from "./passphrase-key"
 
 /** Reports are public ciphertext, so the phrase has to be long enough to resist guessing. */
 export const MIN_PASSPHRASE_LENGTH = 12
@@ -42,6 +44,7 @@ export function setManualPassphrase(passphrase: string): void {
   if (typeof window === "undefined") return
   const problem = passphraseProblem(passphrase)
   if (problem) throw new Error(problem)
+  registerSecret(passphrase.trim())
   localStorage.setItem(PASSPHRASE_KEY, passphrase.trim())
 }
 
@@ -54,6 +57,7 @@ export function restoreManualPassphrase(passphrase: string): void {
   if (typeof window === "undefined") return
   const trimmed = passphrase.trim()
   if (!trimmed) return
+  registerSecret(trimmed)
   localStorage.setItem(PASSPHRASE_KEY, trimmed)
 }
 

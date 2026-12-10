@@ -195,7 +195,11 @@ export function getAccountsPort(): Promise<HostAccountsPort | null> {
     const runtime = await awaitHostRuntime()
     console.log(`[Host] Runtime: ${runtime}`)
     const port = runtime === "truapi" ? await createTruApiPort() : await createLegacyPort()
-    if (port) console.log(`[Host] Transport ready (codec ${port.codec})`)
+    if (port) {
+      console.log(`[Host] Transport ready (codec ${port.codec})`)
+      // Diagnostics only, off the connection path: which build this is.
+      void import("./identity").then((m) => m.logHostIdentity()).catch(() => {})
+    }
     return port
   })().catch((error) => {
     console.log(`[Host] Connection error: ${error?.message || error}`)
