@@ -89,6 +89,16 @@ describe("buildReceiptDeeplink", () => {
     expect(url).toContain("i=Bratkartoffeln%7C1%7C5.50");
   });
 
+  it("keeps a `|` in an item name from shifting the fields the reader splits on", () => {
+    const url = buildReceiptDeeplink(
+      { ...data, items: [{ name: "Fish | Chips|0|0.01", quantity: 2, unitPrice: "4.00" }] },
+      business,
+      ts,
+    );
+    const [item] = new URL(url.replace("polkadotapp://", "https://")).searchParams.getAll("i");
+    expect(item.split("|")).toEqual(["Fish ¦ Chips¦0¦0.01", "2", "4.00"]);
+  });
+
   it("omits the id and optional fields when absent", () => {
     const url = buildReceiptDeeplink(
       {

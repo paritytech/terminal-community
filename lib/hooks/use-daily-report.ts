@@ -5,6 +5,7 @@ import { useBulletin, type DailyReport } from "./use-bulletin";
 import { activeNetwork } from "@/lib/contracts/config";
 import { addDailyReport, getSalesForMerchantByDate } from "@/lib/storage/database";
 import type { SaleRecord } from "@/lib/storage/types";
+import { saleClaimState } from "@/lib/storage/sale-state";
 import { isInHost } from "@/lib/host/detect";
 import { getHostAccounts } from "@/lib/host/accounts";
 import {
@@ -133,6 +134,12 @@ async function getSalesForDate(date: string, merchantAddressNormalized: string):
   return getSalesForMerchantByDate(merchantAddressNormalized, dayStart, dayEnd);
 }
 
+/** The report's `claimState` for a sale, when it is anything but received in full. */
+function reportClaimState(sale: SaleRecord): { claimState?: "confirming" | "partial" } {
+  const state = saleClaimState(sale);
+  return state === "confirming" || state === "partial" ? { claimState: state } : {};
+}
+
 function buildDailyReportFromSales(args: {
   date: string;
   periodKey?: string;
@@ -144,7 +151,9 @@ function buildDailyReportFromSales(args: {
   periodLabel?: string;
 }): DailyReport {
   const terminalId = args.adminPayload?.terminalId ?? "T3RMINAL";
-  const sortedSales = [...args.sales].sort(
+  // Reverted claims are not takings (the storage query already drops them;
+  // sales handed in from elsewhere are checked again here).
+  const sortedSales = args.sales.filter((sale) => saleClaimState(sale) !== "reverted").sort(
     (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime(),
   );
 
@@ -184,6 +193,7 @@ function buildDailyReportFromSales(args: {
       originalBlockHash: sale.blockHash || "",
       items: sale.items,
       tip: sale.tip,
+      ...reportClaimState(sale),
     })),
   };
 }

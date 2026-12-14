@@ -345,11 +345,18 @@ export const SAVE_RECEIPT_DEEPLINK_PATH = "/r"
  * The Polkadot app's scanner routes `polkadotapp://<name>.<tld>/…` to that
  * product (the in-app scanner on iOS accepts only this scheme), rewriting it to
  * https and keeping the path and query. Keys are abbreviated for QR density;
- * each repeated `i` is `name|quantity|unitPrice`. `URLSearchParams` owns the
+ * each repeated `i` is `name|quantity|unitPrice`; a `|` inside a field is
+ * written as `¦` so it cannot shift the fields the reader splits on (an item
+ * "Fish | Chips" would otherwise price itself). `URLSearchParams` owns the
  * `+`/`%XX` encoding. `id` (saleId) is required by the reader; a sale minted
  * without one yields a QR the app rejects. `c` and `t` are legacy: the reader
  * ignores them.
  */
+/** One `|`-separated field of an `i` param, with no `|` of its own. */
+function itemField(value: string | number): string {
+  return String(value).replaceAll("|", "¦")
+}
+
 export function buildReceiptDeeplink(
   data: ReceiptData,
   business: BusinessProfile,
@@ -369,7 +376,7 @@ export function buildReceiptDeeplink(
   if (business.addressLine2) params.set("a2", business.addressLine2)
   if (business.phone) params.set("tel", business.phone)
   for (const item of data.items ?? []) {
-    params.append("i", `${item.name}|${item.quantity}|${item.unitPrice}`)
+    params.append("i", [item.name, item.quantity, item.unitPrice].map(itemField).join("|"))
   }
   if (data.blockHash) params.set("bh", data.blockHash)
   if (data.blockNumber != null) params.set("bk", String(data.blockNumber))

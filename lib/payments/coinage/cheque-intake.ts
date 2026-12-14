@@ -30,6 +30,7 @@
 
 import { blake2b256 } from "@polkadot-labs/hdkd-helpers";
 import { decryptStatementData } from "./ecies";
+import { MAX_STATEMENT_DATA_BYTES } from "./codec";
 import { normalizeAmount } from "./deeplink";
 import { NotClaimedError, NothingClaimedError, TopUpRefusal } from "./claim";
 
@@ -55,7 +56,7 @@ export const MAX_CHEQUES_PER_SALE = 16;
 /** How often a re-posted cheque may start its failed claim again on its own. */
 export const MAX_REPOST_RUNS = 2;
 
-export type SkipReason = "empty" | "decrypt_failed" | "id_mismatch" | "amount_mismatch";
+export type SkipReason = "empty" | "oversized" | "decrypt_failed" | "id_mismatch" | "amount_mismatch";
 
 export type StatementMatch =
   | { ok: true; cheque: ChequePayload; key: string }
@@ -73,6 +74,10 @@ export function matchStatement(
   expectedAmount: string,
 ): StatementMatch {
   if (!data || data.length === 0) return { ok: false, reason: "empty", detail: "statement has no data — skip" };
+  // No cheque is this large; refused before any decryption or decoding work.
+  if (data.length > MAX_STATEMENT_DATA_BYTES) {
+    return { ok: false, reason: "oversized", detail: `statement data is ${data.length} bytes (at most ${MAX_STATEMENT_DATA_BYTES}) — skip` };
+  }
 
   let cheque: ChequePayload;
   try {

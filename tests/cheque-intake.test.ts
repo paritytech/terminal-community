@@ -3,7 +3,13 @@ import { chacha20poly1305 } from "@noble/ciphers/chacha.js";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
-import { encodeW3sEncryptedPayloadV1, encodeW3sPaymentDataV1 } from "@/lib/payments/coinage/codec";
+import { compact, str, u64 } from "scale-ts";
+import {
+  encodeW3sEncryptedPayloadV1,
+  encodeW3sPaymentDataV1,
+  MAX_COINS_PER_CHEQUE,
+  MAX_STATEMENT_DATA_BYTES,
+} from "@/lib/payments/coinage/codec";
 import { NotClaimedError, NothingClaimedError, StatusInterruptedError, TopUpRefusal } from "@/lib/payments/coinage/claim";
 import {
   amountsMatch,
@@ -30,16 +36,21 @@ const PAYMENT_ID = "abc123";
 
 /** The customer app's sender: a cheque sealed to the terminal's QR key. */
 function seal(payload: { amount: string; id: string; coins?: Uint8Array[]; timestamp?: bigint }, to = terminal.publicKey) {
-  const ephemeral = x25519.keygen();
-  const shared = x25519.getSharedSecret(ephemeral.secretKey, to);
-  const aeadKey = hkdf(sha256, shared, new Uint8Array(0), new Uint8Array(0), 32);
-  const nonce = crypto.getRandomValues(new Uint8Array(12));
   const plaintext = encodeW3sPaymentDataV1({
     amount: payload.amount,
     id: payload.id,
     timestamp: payload.timestamp ?? 1n,
     coins: payload.coins ?? [new Uint8Array(64).fill(3)],
   });
+  return sealPlaintext(plaintext, to);
+}
+
+/** Seal any plaintext, well-formed or not — what a hostile sender can post. */
+function sealPlaintext(plaintext: Uint8Array, to = terminal.publicKey) {
+  const ephemeral = x25519.keygen();
+  const shared = x25519.getSharedSecret(ephemeral.secretKey, to);
+  const aeadKey = hkdf(sha256, shared, new Uint8Array(0), new Uint8Array(0), 32);
+  const nonce = crypto.getRandomValues(new Uint8Array(12));
   const sealed = chacha20poly1305(aeadKey, nonce).encrypt(plaintext);
   const encryptedData = new Uint8Array(nonce.length + sealed.length);
   encryptedData.set(nonce);
@@ -74,6 +85,34 @@ describe("matchStatement", () => {
     expect(match(seal({ amount: "12.50", id: PAYMENT_ID }, stranger))).toMatchObject({ reason: "decrypt_failed" });
     expect(match(seal({ amount: "12.50", id: "other" }))).toMatchObject({ reason: "id_mismatch" });
     expect(match(seal({ amount: "12.00", id: PAYMENT_ID }))).toMatchObject({ reason: "amount_mismatch" });
+  });
+
+  it("refuses a statement no cheque could fill before decrypting it", () => {
+    const m = match(new Uint8Array(MAX_STATEMENT_DATA_BYTES + 1));
+    expect(m).toMatchObject({ ok: false, reason: "oversized" });
+  });
+
+  it("refuses a cheque of countless empty coins without building them", () => {
+    // amount "12.50", timestamp, then a coin count far past the cap and one
+    // empty "coin" per byte — what used to cost an object per byte.
+    const count = MAX_COINS_PER_CHEQUE + 1;
+    const plaintext = new Uint8Array([
+      ...str.enc("12.50"),
+      ...u64.enc(1n),
+      ...compact.enc(count),
+      ...new Uint8Array(count),
+      ...str.enc(PAYMENT_ID),
+    ]);
+    const m = match(sealPlaintext(plaintext));
+    expect(m).toMatchObject({ ok: false, reason: "decrypt_failed" });
+    if (!m.ok) expect(m.detail).toMatch(/declares \d+ coins/);
+  });
+
+  it("still takes a cheque carrying the most coins allowed", () => {
+    const coins = Array.from({ length: MAX_COINS_PER_CHEQUE }, (_, i) => new Uint8Array(64).fill(i % 256));
+    const data = seal({ amount: "12.50", id: PAYMENT_ID, coins });
+    expect(data.length).toBeLessThanOrEqual(MAX_STATEMENT_DATA_BYTES);
+    expect(match(data).ok).toBe(true);
   });
 
   it("never puts a stranger's line breaks or long strings into the log line", () => {

@@ -41,7 +41,9 @@ export default defineConfig<object, { hostRuntime: HostRuntime }>({
   ],
 
   webServer: {
-    command: 'npx next dev --port 5199',
+    // The scanner's wasm is a build artifact (git-ignored); `next dev` alone
+    // does not run the `predev` hook that stages it.
+    command: 'node scripts/copy-zxing-wasm.mjs && npx next dev --port 5199',
     url: 'http://localhost:5199',
     reuseExistingServer: !process.env.CI,
     timeout: 120_000, // Next.js cold compile can be slow in CI
