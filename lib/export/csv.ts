@@ -8,6 +8,7 @@
 import type { DailyReportTransaction } from "@/lib/hooks/use-bulletin";
 import { getAllDailyReports, getSalesForMerchantByDate } from "@/lib/storage/database";
 import type { SaleRecord } from "@/lib/storage/types";
+import { saleClaimState } from "@/lib/storage/sale-state";
 import { normalizeToAssetHubAddress } from "@/lib/utils/address";
 
 export interface ExportRow {
@@ -40,10 +41,22 @@ export interface SaleLike {
   items?: ReadonlyArray<{ name: string; quantity: number; unitPrice: string }>;
 }
 
+/**
+ * The Status column: "Finished" for a sale received in full, "Confirming"
+ * while the host has not given its last word on a coins claim, "Partial" when
+ * less arrived than was asked (the amount is what arrived).
+ */
+function exportStatus(state: "received" | "confirming" | "partial" | "reverted" | undefined, fallback: string): string {
+  if (state === "confirming") return "Confirming";
+  if (state === "partial") return "Partial";
+  if (state === "reverted") return "Reverted";
+  return fallback;
+}
+
 export function saleToSaleLike(s: SaleRecord): SaleLike {
   return {
     saleId: s.saleId,
-    status: "Finished",
+    status: exportStatus(saleClaimState(s), "Finished"),
     saleTotal: s.amount,
     asset: s.asset,
     merchant: s.merchantAddressNormalized ?? s.merchantAddress,
@@ -59,7 +72,7 @@ export function saleToSaleLike(s: SaleRecord): SaleLike {
 export function txToSaleLike(tx: DailyReportTransaction): SaleLike {
   return {
     saleId: tx.saleId,
-    status: tx.status,
+    status: exportStatus(tx.claimState, tx.status),
     saleTotal: tx.amountFormatted,
     asset: tx.asset,
     merchant: tx.originalMerchant || tx.evmMerchant,
@@ -121,7 +134,10 @@ export function exportSaleKey(sale: SaleLike): string {
 
 /**
  * Collect the export rows for one YYYY-MM-DD day: saved Bulletin reports for
- * the day first (authoritative), then any local sales not already covered.
+ * the day first (authoritative for what was sold), then any local sales not
+ * already covered. Where this device still holds the sale, its claim state is
+ * the newer word: a report written while a claim was confirming says so, and
+ * the claim may since have finalized or been reverted.
  * `readDailyReport` comes from useBulletin at the call site.
  */
 export async function fetchExportRowsForDate(
@@ -150,10 +166,17 @@ export async function fetchExportRowsForDate(
   const merchant = normalizeToAssetHubAddress(merchantIdentity);
   const dayStart = new Date(date + "T00:00:00");
   const dayEnd = new Date(date + "T23:59:59.999");
-  const sales = await getSalesForMerchantByDate(merchant, dayStart, dayEnd);
+  const sales = await getSalesForMerchantByDate(merchant, dayStart, dayEnd, { includeReverted: true });
   for (const localSale of sales.map(saleToSaleLike)) {
     const key = exportSaleKey(localSale);
-    if (!salesByKey.has(key)) salesByKey.set(key, localSale);
+    const reported = salesByKey.get(key);
+    if (reported) {
+      // A refund is the report's own record; only the claim state is newer here.
+      if (reported.status !== "Refunded") reported.status = localSale.status;
+    } else if (localSale.status !== "Reverted") {
+      // A reverted claim no report listed never counted: nothing to correct.
+      salesByKey.set(key, localSale);
+    }
   }
 
   return [...salesByKey.values()]

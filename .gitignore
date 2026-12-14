@@ -65,3 +65,6 @@ deployments/
 .claude/settings.local.json
 .claude/sessions/
 .claude/cache/
+
+# Staged from zxing-wasm by scripts/copy-zxing-wasm.mjs (predev/prebuild)
+/public/zxing_reader.wasm

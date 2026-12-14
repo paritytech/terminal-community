@@ -111,6 +111,9 @@ export function buildReportPrintDocument(report: DailyReport, kind: Extract<Prin
   const asset = report.transactions[0]?.asset ?? "";
   const finished = report.transactions.filter((tx) => tx.status === "Finished").length;
   const refunded = report.transactions.filter((tx) => tx.status === "Refunded").length;
+  // Coins claims not plainly final and full, so the paper says so too.
+  const confirming = report.transactions.filter((tx) => tx.claimState === "confirming").length;
+  const partial = report.transactions.filter((tx) => tx.claimState === "partial").length;
   const sortedTransactions = [...report.transactions].sort((a, b) => Number(a.timestamp) - Number(b.timestamp));
   const firstSale = sortedTransactions[0]?.saleId;
   const lastSale = sortedTransactions.at(-1)?.saleId;
@@ -129,6 +132,8 @@ export function buildReportPrintDocument(report: DailyReport, kind: Extract<Prin
       { label: "Transactions", value: String(report.totalTransactions) },
       { label: "Finished", value: String(finished) },
       { label: "Refunded", value: String(refunded) },
+      ...(confirming > 0 ? [{ label: "Still confirming", value: String(confirming) }] : []),
+      ...(partial > 0 ? [{ label: "Paid in part", value: String(partial) }] : []),
       ...(firstSale ? [{ label: "First record", value: shortRef(firstSale) }] : []),
       ...(lastSale ? [{ label: "Last record", value: shortRef(lastSale) }] : []),
     ],

@@ -4,6 +4,7 @@ import {
   detectHostEnvironment,
   IFRAME_PROBE_MS,
   isInHost,
+  isTrustedHostOrigin,
   isTruApiRuntime,
   onTruApi,
   resetHostRuntime,
@@ -165,6 +166,47 @@ describe("awaitHostRuntime", () => {
       expect(frame.__HOST_API_PORT__).toBeUndefined();
       await vi.advanceTimersByTimeAsync(1);
       expect(decided).toBe("native");
+    });
+
+    it("does not ask, or take a port from, a site that frames it but is not a known host", async () => {
+      vi.useFakeTimers();
+      const { frame, parent, posted, deliver } = framedWindow({ ancestorOrigin: "https://evil.example" });
+      g.window = frame;
+      const decided = awaitHostRuntime();
+      // The framing site answers as a web host would; it is not one we know.
+      deliver({ source: parent, origin: "https://evil.example", data: { type: "truapi-init" }, ports: [{}] });
+      expect(await decided).toBe("native");
+      expect(posted).toEqual([]);
+      expect(frame.__HOST_API_PORT__).toBeUndefined();
+    });
+
+    it("without ancestorOrigins (Firefox), takes a port only from a known host", async () => {
+      vi.useFakeTimers();
+      const { frame, parent, posted, deliver } = framedWindow();
+      g.window = frame;
+      let decided: string | null = null;
+      void awaitHostRuntime().then((r) => (decided = r));
+      expect(posted[0]).toEqual({ data: { type: "truapi-ready" }, origin: "*" });
+      deliver({ source: parent, origin: "https://evil.example", data: { type: "truapi-init" }, ports: [{}] });
+      deliver({ source: parent, origin: "https://dot.li.evil.example", data: { type: "truapi-init" }, ports: [{}] });
+      deliver({ source: parent, origin: "http://dot.li", data: { type: "truapi-init" }, ports: [{}] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(decided).toBeNull();
+      expect(frame.__HOST_API_PORT__).toBeUndefined();
+      const port = { postMessage() {} };
+      deliver({ source: parent, origin: "https://dot.li", data: { type: "truapi-init" }, ports: [port] });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(decided).toBe("truapi");
+      expect(frame.__HOST_API_PORT__).toBe(port);
+    });
+
+    it("knows the dot.li hosts and a local host, and nothing that only looks like them", () => {
+      for (const ok of ["https://dot.li", "https://app.dot.li", "https://paseo.li", "https://terminal.app.paseo.li", "http://127.0.0.1:5199", "http://localhost:3000"]) {
+        expect(isTrustedHostOrigin(ok), ok).toBe(true);
+      }
+      for (const bad of ["https://evil.example", "https://dot.li.evil.example", "https://evildot.li", "http://dot.li", "null", "", undefined, "not a url"]) {
+        expect(isTrustedHostOrigin(bad), String(bad)).toBe(false);
+      }
     });
 
     it("settles on codec 1 when the framing host never answers (a codec-1 container ignores the question)", async () => {

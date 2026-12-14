@@ -124,6 +124,28 @@ export const IFRAME_PROBE_MS = 1500
 let iframePortAdopted = false
 
 /**
+ * Sites allowed to hand this frame a host port: the dot.li web hosts (on both
+ * networks, subdomains included) and a local host for development and e2e.
+ * Anyone can frame the product; only these may act as its host. Phones and
+ * Desktop never get here — they are not iframes and publish their globals.
+ */
+const TRUSTED_HOST_DOMAINS = ["dot.li", "paseo.li"]
+const LOCAL_HOSTNAMES = ["localhost", "127.0.0.1"]
+
+export function isTrustedHostOrigin(origin: string | null | undefined): boolean {
+  if (!origin || origin === "null") return false
+  let url: URL
+  try {
+    url = new URL(origin)
+  } catch {
+    return false
+  }
+  if (LOCAL_HOSTNAMES.includes(url.hostname)) return url.protocol === "http:" || url.protocol === "https:"
+  if (url.protocol !== "https:") return false
+  return TRUSTED_HOST_DOMAINS.some((d) => url.hostname === d || url.hostname.endsWith(`.${d}`))
+}
+
+/**
  * Ask a framing host whether it speaks TrUAPI, loading neither client.
  *
  * A TrUAPI web host (`@parity/truapi-host` `createIframeHost`, which dot.li
@@ -150,8 +172,16 @@ function probeIframeHost(timeoutMs: number): Promise<HostRuntime> {
       return
     }
     const target = parent
+    // The framing site, where the browser reports it (not Firefox). A frame
+    // whose parent is not a known host never asks and never takes a port: it
+    // settles on codec 1, as under a container that does not answer.
     const ancestor = window.location?.ancestorOrigins?.[0]
     const hostOrigin = ancestor && ancestor !== "null" ? ancestor : null
+    if (hostOrigin && !isTrustedHostOrigin(hostOrigin)) {
+      console.warn(`[Host] ${hostOrigin} is not a known host — not asking it for a TrUAPI port`)
+      resolve("native")
+      return
+    }
 
     const finish = (value: HostRuntime) => {
       clearInterval(timer)
@@ -161,6 +191,9 @@ function probeIframeHost(timeoutMs: number): Promise<HostRuntime> {
     }
     const onMessage = (event: MessageEvent) => {
       if (event.source !== target) return
+      // Without ancestorOrigins the answer's own origin is all there is to go
+      // by, so it is checked against the known hosts either way.
+      if (!isTrustedHostOrigin(event.origin)) return
       if (hostOrigin && event.origin !== hostOrigin) return
       if ((event.data as { type?: unknown } | null)?.type !== "truapi-init") return
       const [port] = event.ports ?? []

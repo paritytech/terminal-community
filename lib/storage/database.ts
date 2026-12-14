@@ -204,12 +204,17 @@ export async function getSalesAwaitingClaimFinality(): Promise<Array<{ saleId: s
 }
 
 /**
- * Get all sales matching a normalized merchant address for a date range
+ * Sales matching a normalized merchant address for a date range — the ones
+ * that count as takings. A coins sale the host later reverted is left out:
+ * nothing landed, so it belongs in no report, export or period total (History
+ * still shows it, from its own query). `includeReverted` is for the export,
+ * which corrects a saved report that still lists one.
  */
 export async function getSalesForMerchantByDate(
   merchantAddressNormalized: string,
   dateStart: Date,
-  dateEnd: Date
+  dateEnd: Date,
+  opts: { includeReverted?: boolean } = {},
 ): Promise<SaleRecord[]> {
   const all = await readTable<SaleRecord>(TABLES.sales);
   return all
@@ -217,9 +222,66 @@ export async function getSalesForMerchantByDate(
       const matchAddr = s.merchantAddressNormalized === merchantAddressNormalized ||
                         s.merchantAddress === merchantAddressNormalized;
       const saleDate = new Date(s.timestamp);
-      return matchAddr && saleDate >= dateStart && saleDate <= dateEnd;
+      const counts = opts.includeReverted || !s.revertedAt;
+      return matchAddr && counts && saleDate >= dateStart && saleDate <= dateEnd;
     })
     .sort((a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime());
+}
+
+/** How long a sale stays on the device once a closed report holds it. */
+export const SALE_RETENTION_DAYS = 90;
+
+function localYmd(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+/**
+ * Drop sales the device no longer needs to hold, so the sales table — read
+ * and written whole on every sale, in a store whose one quota every table
+ * shares — does not grow until a full store stops coin sales.
+ *
+ * A sale goes only when all three hold:
+ *   - it is older than `retentionDays`;
+ *   - its claim has its last word (finalized or reverted; a sale with no
+ *     coins claim was final when recorded) — a confirming one stays for the
+ *     watcher;
+ *   - a closed (Z) report for its day already lists it — its day has a
+ *     finalized report closed at or after the sale — so the encrypted
+ *     report on Bulletin keeps the record.
+ *
+ * A sale in no closed report is kept however old: the device is its only copy.
+ * Returns how many were dropped.
+ */
+export async function pruneSettledSales(
+  opts: { now?: Date; retentionDays?: number } = {},
+): Promise<number> {
+  const now = opts.now ?? new Date();
+  const cutoff = now.getTime() - (opts.retentionDays ?? SALE_RETENTION_DAYS) * 86_400_000;
+
+  // Per day, the latest moment a finalized report closed it.
+  const closedUntil = new Map<string, number>();
+  for (const report of await readTable<DailyReportRecord>(TABLES.dailyReports)) {
+    if (!report.finalized) continue;
+    const day = report.date.split('#')[0] ?? report.date;
+    const closedAt = new Date(report.periodClosedAt ?? report.publishedAt).getTime();
+    if (Number.isFinite(closedAt)) closedUntil.set(day, Math.max(closedUntil.get(day) ?? 0, closedAt));
+  }
+
+  const prunable = (sale: SaleRecord): boolean => {
+    const at = new Date(sale.timestamp);
+    const t = at.getTime();
+    if (!Number.isFinite(t) || t >= cutoff) return false;
+    const settled = Boolean(sale.revertedAt || sale.finalizedAt || !sale.topUpId);
+    if (!settled) return false;
+    const closed = closedUntil.get(localYmd(at));
+    return closed != null && t <= closed;
+  };
+
+  return mutateTable<SaleRecord, number>(TABLES.sales, (records) => {
+    const kept = records.filter((sale) => !prunable(sale));
+    const dropped = records.length - kept.length;
+    return { records: dropped > 0 ? kept : null, result: dropped };
+  });
 }
 
 // ========== PENDING PAYMENTS ==========

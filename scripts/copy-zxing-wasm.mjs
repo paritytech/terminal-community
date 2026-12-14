@@ -21,7 +21,8 @@
  * path) makes a version bump copy the right binary automatically.
  */
 import { createRequire } from "node:module";
-import { copyFileSync, mkdirSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { copyFileSync, mkdirSync, readFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,11 +31,12 @@ const SCRIPT_DIR = dirname(fileURLToPath(import.meta.url));
 const APP_ROOT = resolve(SCRIPT_DIR, "..");
 const DEST = resolve(APP_ROOT, "public", "zxing_reader.wasm");
 
-function sizeOf(path) {
+/** SHA-256 of a file, or null when it is not there. */
+function digestOf(path) {
   try {
-    return statSync(path).size;
+    return createHash("sha256").update(readFileSync(path)).digest("hex");
   } catch {
-    return -1;
+    return null;
   }
 }
 
@@ -52,9 +54,10 @@ try {
   process.exit(1);
 }
 
-// Skip the copy when the destination already matches by size — keeps `next dev`
-// fast and avoids needless file churn on every restart.
-if (sizeOf(src) === sizeOf(DEST)) {
+// Skip the copy only when the destination is byte-for-byte the installed
+// binary (a size match let a different file of the same size stand). Keeps
+// `next dev` restarts from touching the file needlessly.
+if (digestOf(DEST) === digestOf(src)) {
   console.log("[copy-zxing-wasm] public/zxing_reader.wasm is up to date");
   process.exit(0);
 }

@@ -21,6 +21,7 @@ import {
 } from "@/lib/storage/database";
 import { normalizeToAssetHubAddress } from "@/lib/utils/address";
 import type { SaleRecord } from "@/lib/storage/types";
+import { saleClaimState } from "@/lib/storage/sale-state";
 import { onStorageChange } from "@/lib/storage/host-storage";
 import { useBulletin, type DailyReport, type DailyReportTransaction } from "@/lib/hooks/use-bulletin";
 import { type PeriodReportArgs } from "@/lib/hooks/use-daily-report";
@@ -34,6 +35,25 @@ import { isHostPrinterAvailable, printHostDocument, type PrintDocumentKind } fro
 import { buildReportPrintDocument } from "@/lib/receipts/thermal-print";
 import { warmUpReportPath } from "@/lib/host/warmup";
 import { csvLine } from "@/lib/export/csv";
+
+
+/**
+ * Before a Z report: coins sales the host has not given its last word on yet.
+ * They go into the closed report marked "confirming", and one could still be
+ * reverted, so the merchant may prefer to wait a moment.
+ */
+function ConfirmingSalesWarning({ sales }: { sales: SaleRecord[] }) {
+  const confirming = sales.filter((sale) => saleClaimState(sale) === "confirming").length;
+  if (confirming === 0) return null;
+  return (
+    <p data-testid="finalize-confirming-warning" className="text-status-warning text-body-s">
+      {confirming === 1
+        ? "1 payment is still confirming. The report will mark it as confirming, and it could still be reverted."
+        : `${confirming} payments are still confirming. The report will mark them as confirming, and they could still be reverted.`}{" "}
+      Waiting a moment avoids that.
+    </p>
+  );
+}
 
 export default function DailyReportsPage() {
   const symbol = useAssetSymbol();
@@ -567,6 +587,7 @@ export default function DailyReportsPage() {
               This saves a final Z report and closes <span className="text-white">{confirmFinalizeTarget.periodLabel ?? confirmFinalizeTarget.periodKey}</span>.
               This period can no longer be updated. New sales will start another period.
             </p>
+            <ConfirmingSalesWarning sales={confirmFinalizeTarget.sales} />
             <div className="flex gap-3 pt-2">
               <button
                 type="button"

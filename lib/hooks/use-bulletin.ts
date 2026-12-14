@@ -44,6 +44,13 @@ export interface DailyReportTransaction {
   items?: DailyReportItem[];
   /** Tip portion of this sale (decimal string). Summed across the report. */
   tip?: string;
+  /**
+   * Set when the coins claim is not plainly final and full: `confirming` (the
+   * host had not yet given its last word when the report was written) or
+   * `partial` (final, but less arrived than was asked; `amount` is what
+   * arrived). Absent means received in full. Older readers ignore it.
+   */
+  claimState?: "confirming" | "partial";
 }
 
 export interface DailyReport {
